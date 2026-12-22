@@ -1,0 +1,31 @@
+# Incubator default configuration. Copy it and pass --config to use other
+# settings. It holds no secrets: API keys belong in .env only.
+
+# Live trading is disabled in v1. Leaving this false is one of three locks.
+allow_live: false
+
+data:
+  # Where Parquet candles and the SQLite metadata DB are stored.
+  dir: data
+  # Bybit category: linear (USDT perpetuals). spot is planned for later.
+  category: linear
+  # Default datasets for `incubator data fetch` with no --symbol/--tf.
+  # Every symbol is fetched for every timeframe listed.
+  symbols: [BTCUSDT, ETHUSDT]
+  timeframes: [1h, 15m]
+  # First date to download when a dataset is empty (UTC).
+  since: "2022-01-01"
+  # Also download funding-rate history and instrument rules for perpetuals.
+  funding: true
+  instruments: true
+
+bybit:
+  # Seconds between public REST requests. Bybit allows 600 requests / 5 s per
+  # IP; we stay far below it because a 403 means a 10-minute ban.
+  request_interval: 0.1
+  timeout: 10
+  max_retries: 5
+
+logging:
+  dir: logs
+  level: INFO
