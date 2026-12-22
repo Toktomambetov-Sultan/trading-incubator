@@ -211,7 +211,7 @@ def scorecard(
     for label in ("up", "down", "sideways"):
         r = joined.loc[joined["market_type"] == label, "ret"]
         days = len(r)
-        ret = float((1 + r).prod() - 1) if days else 0.0
+        ret = float(np.prod(1 + r.to_numpy(dtype="float64")) - 1) if days else 0.0
         judged = days >= cfg.g2_regime_min_days
         passed = (ret >= cfg.g2_min_regime_return) if judged else None
         types.append(
