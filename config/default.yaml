@@ -29,3 +29,37 @@ bybit:
 logging:
   dir: logs
   level: INFO
+
+registry:
+  # Strategy versions, runs, sweeps, gate checks and paper-trading state.
+  path: data/registry.db
+
+evaluation:
+  # The most recent share of bars that tuning never sees (used once, by gate G2).
+  holdout_fraction: 0.2
+  # What sweeps and walk-forward maximise: sharpe, sortino, calmar,
+  # total_return, cagr or profit_factor.
+  objective: sharpe
+  # Sweep points with fewer trades than this are not ranked.
+  min_trades: 10
+  # Parallel worker processes; null = number of CPUs minus one.
+  workers: null
+  # Walk-forward: folds, train length as a multiple of the test length, and
+  # random parameter sets tried per fold.
+  wf_folds: 5
+  wf_train_ratio: 3.0
+  wf_samples: 40
+  seed: 0
+
+gates:
+  # Starting values from the spec, not proven targets: tune them.
+  # G1 backtest -> validation (on the tuning period, holdout excluded)
+  g1_min_trades: 100
+  g1_min_years: 2.0
+  g1_min_profit_factor: 1.2
+  g1_max_drawdown: 0.25
+  # G2 validation -> paper
+  g2_min_wf_ratio: 0.5        # walk-forward OOS Sharpe >= 50% of in-sample
+  g2_fee_multiplier: 2.0      # must stay profitable with fees doubled
+  g2_min_symbols: 2           # profitable on at least this many symbols, same params
+  g2_symbols: null            # null = data.symbols

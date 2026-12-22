@@ -62,6 +62,49 @@ class LoggingConfig(BaseModel):
     level: Literal["DEBUG", "INFO", "WARNING", "ERROR"] = "INFO"
 
 
+class RegistryConfig(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    path: Path = Path("data/registry.db")
+
+
+class EvaluationConfig(BaseModel):
+    """How sweeps and validation runs are done."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    holdout_fraction: float = Field(default=0.2, ge=0, lt=1)
+    objective: Literal["sharpe", "sortino", "calmar", "total_return", "cagr", "profit_factor"] = (
+        "sharpe"
+    )
+    min_trades: int = Field(default=10, ge=0)  # a sweep point with fewer trades is not ranked
+    workers: int | None = Field(default=None, ge=1)  # None = CPU count - 1
+    wf_folds: int = Field(default=5, ge=1)
+    wf_train_ratio: float = Field(default=3.0, gt=0)
+    wf_samples: int = Field(default=40, ge=1)  # random parameter sets tried per fold
+    seed: int = 0
+
+
+class GatesConfig(BaseModel):
+    """Promotion thresholds. Starting values from the spec; tune them on real results."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    g1_min_trades: int = 100
+    g1_min_years: float = 2.0
+    g1_min_profit_factor: float = 1.2
+    g1_max_drawdown: float = 0.25
+    g2_min_wf_ratio: float = 0.5
+    g2_fee_multiplier: float = 2.0
+    g2_min_symbols: int = 2
+    g2_symbols: list[str] | None = None  # None = data.symbols
+
+    @field_validator("g2_symbols")
+    @classmethod
+    def _upper(cls, v: list[str] | None) -> list[str] | None:
+        return [s.strip().upper() for s in v] if v else v
+
+
 class AppConfig(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
@@ -69,6 +112,9 @@ class AppConfig(BaseModel):
     data: DataConfig = Field(default_factory=DataConfig)
     bybit: BybitConfig = Field(default_factory=BybitConfig)
     logging: LoggingConfig = Field(default_factory=LoggingConfig)
+    registry: RegistryConfig = Field(default_factory=RegistryConfig)
+    evaluation: EvaluationConfig = Field(default_factory=EvaluationConfig)
+    gates: GatesConfig = Field(default_factory=GatesConfig)
 
 
 class Secrets(BaseSettings):

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import datetime as dt
 import logging
+from collections.abc import Callable
 from pathlib import Path
 from typing import Annotated
 
@@ -19,6 +20,10 @@ from incubator.data import downloader
 from incubator.data.bybit_client import BybitMarketClient, RateLimitBanError
 from incubator.data.downloader import MarketDataClient
 from incubator.data.store import MarketStore
+from incubator.evaluation.market import MissingDataError
+from incubator.evaluation.service import Evaluator
+from incubator.evaluation.sweep import StrategyClass, best_point
+from incubator.registry.repo import GateResult, Registry, VersionInfo
 from incubator.sdk.discovery import discover_strategies, get_strategy
 
 app = typer.Typer(no_args_is_help=True, help="Trading algorithm incubator.")
@@ -193,6 +198,7 @@ def backtest(
     funding: Annotated[bool, typer.Option(help="Charge funding")] = True,
     show_trades: Annotated[int, typer.Option(help="Print the last N trades")] = 0,
     out: Annotated[Path | None, typer.Option(help="Write the full result as JSON")] = None,
+    save: Annotated[bool, typer.Option(help="Store the run in the registry")] = True,
     config: ConfigOpt = None,
 ) -> None:
     """Backtest one strategy on stored candles and print its metrics."""
@@ -264,6 +270,339 @@ def backtest(
         out.parent.mkdir(parents=True, exist_ok=True)
         out.write_text(res.model_dump_json(indent=1), encoding="utf-8")
         typer.echo(f"result written to {out}")
+    if save:
+        reg = Registry(cfg.registry.path)
+        try:
+            ver = Evaluator(cfg, store, reg).register(cls, res.params, sym, timeframe)
+            reg.save_run(res, ver.id, purpose="manual")
+        finally:
+            reg.close()
+        typer.echo(f"saved run {res.run_id} under version #{ver.id} (stage {ver.stage})")
+
+
+# ---------- evaluation and registry ----------
+
+
+def _services(cfg: AppConfig) -> tuple[Evaluator, Registry]:
+    reg = Registry(cfg.registry.path)
+    return Evaluator(cfg, MarketStore(cfg.data.dir), reg), reg
+
+
+def _fail(msg: str) -> typer.Exit:
+    typer.echo(f"error: {msg}", err=True)
+    return typer.Exit(1)
+
+
+def _strategy_or_exit(name: str) -> StrategyClass:
+    try:
+        return get_strategy(name)
+    except KeyError as e:
+        raise _fail(str(e.args[0])) from e
+
+
+def _progress(every: int = 10) -> Callable[[int, int], None]:
+    state = {"last": -1}
+
+    def show(done: int, total: int) -> None:
+        pct = done * 100 // total
+        if pct // every != state["last"] // every or done == total:
+            state["last"] = pct
+            typer.echo(f"  {done}/{total} done")
+
+    return show
+
+
+def _fmt_pct(v: object) -> str:
+    return "n/a" if v is None else f"{float(v) * 100:+.1f}%"  # type: ignore[arg-type]
+
+
+def _fmt_num(v: object, nd: int = 2) -> str:
+    return "n/a" if v is None else f"{float(v):.{nd}f}"  # type: ignore[arg-type]
+
+
+@app.command("sweep")
+def sweep(
+    strategy: Annotated[str, typer.Argument(help="Strategy name.")],
+    symbol: Annotated[str | None, typer.Option("--symbol", "-s")] = None,
+    tf: Annotated[str | None, typer.Option("--tf", "-t")] = None,
+    method: Annotated[str, typer.Option(help="grid or random")] = "random",
+    samples: Annotated[int, typer.Option(help="Parameter sets for random search")] = 100,
+    points: Annotated[int, typer.Option(help="Values per parameter for grid search")] = 3,
+    vary: Annotated[
+        list[str] | None,
+        typer.Option("--range", "-r", help="Sweep only this range: name=low:high[:step]"),
+    ] = None,
+    param: Annotated[
+        list[str] | None, typer.Option("--param", "-p", help="Fix a parameter: key=value")
+    ] = None,
+    workers: Annotated[int | None, typer.Option(help="Worker processes")] = None,
+    seed: Annotated[int | None, typer.Option()] = None,
+    top: Annotated[int, typer.Option(help="Print the best N parameter sets")] = 10,
+    config: ConfigOpt = None,
+) -> None:
+    """Backtest many parameter sets in parallel on the tuning period and store them."""
+    cfg = _setup(config)
+    cls = _strategy_or_exit(strategy)
+    sym = (symbol or cls.symbols[0]).upper()
+    timeframe = Timeframe.parse(tf or cls.timeframe)
+    ev, reg = _services(cfg)
+    try:
+        try:
+            sets = ev.param_sets(
+                cls,
+                method=method,
+                ranges=vary or [],
+                fixed=_parse_params(param),
+                points=points,
+                samples=samples,
+                seed=seed,
+            )
+        except ValueError as e:
+            raise _fail(str(e)) from e
+        if not sets:
+            raise _fail("no parameter sets to run")
+        typer.echo(
+            f"sweeping {cls.name} on {sym} {timeframe.value}: {len(sets)} parameter sets "
+            f"({method}), holdout excluded"
+        )
+        try:
+            info, pts = ev.sweep(
+                cls, sym, timeframe, sets, method=method, workers=workers, on_done=_progress()
+            )
+        except MissingDataError as e:
+            raise _fail(str(e)) from e
+        obj = cfg.evaluation.objective
+        errors = [p for p in pts if p.error]
+        typer.echo(
+            f"sweep #{info.id}: {len(pts)} runs in {info.seconds:.1f} s, {len(errors)} errors; "
+            f"ranked by {obj} (min {cfg.evaluation.min_trades} trades)"
+        )
+        if errors:
+            typer.echo(f"  first error: {errors[0].error}")
+        ranked = []
+        remaining = [p for p in pts if not p.error]
+        for _ in range(top):
+            b = best_point(remaining, obj, cfg.evaluation.min_trades)
+            if b is None:
+                break
+            ranked.append(b)
+            remaining = [p for p in remaining if p is not b]
+        for i, p in enumerate(ranked, 1):
+            m = p.metrics
+            typer.echo(
+                f"  {i:>2}. {obj} {_fmt_num(m.get(obj))}  return {_fmt_pct(m.get('total_return'))}"
+                f"  dd {_fmt_pct(m.get('max_drawdown'))}  trades {int(m.get('trades') or 0)}"
+                f"  {p.params}"
+            )
+        if not ranked:
+            typer.echo("  no parameter set made enough trades to be ranked")
+    finally:
+        reg.close()
+
+
+@app.command("walkforward")
+def walkforward_cmd(
+    strategy: Annotated[str, typer.Argument(help="Strategy name.")],
+    symbol: Annotated[str | None, typer.Option("--symbol", "-s")] = None,
+    tf: Annotated[str | None, typer.Option("--tf", "-t")] = None,
+    samples: Annotated[int | None, typer.Option(help="Random parameter sets per fold")] = None,
+    vary: Annotated[
+        list[str] | None,
+        typer.Option("--range", "-r", help="Search only this range: name=low:high[:step]"),
+    ] = None,
+    param: Annotated[
+        list[str] | None, typer.Option("--param", "-p", help="Fix a parameter: key=value")
+    ] = None,
+    workers: Annotated[int | None, typer.Option(help="Worker processes")] = None,
+    config: ConfigOpt = None,
+) -> None:
+    """Rolling train/test validation: tune on each train window, score on the next test window."""
+    cfg = _setup(config)
+    cls = _strategy_or_exit(strategy)
+    sym = (symbol or cls.symbols[0]).upper()
+    timeframe = Timeframe.parse(tf or cls.timeframe)
+    ev, reg = _services(cfg)
+    try:
+        try:
+            sets = ev.param_sets(
+                cls,
+                method="random",
+                ranges=vary or [],
+                fixed=_parse_params(param),
+                samples=samples or cfg.evaluation.wf_samples,
+            )
+            typer.echo(
+                f"walk-forward {cls.name} on {sym} {timeframe.value}: {cfg.evaluation.wf_folds} "
+                f"folds, {len(sets)} parameter sets per fold, holdout excluded"
+            )
+            wf = ev.walkforward(
+                cls, sym, timeframe, param_sets=sets, workers=workers, on_progress=typer.echo
+            )
+        except (ValueError, MissingDataError) as e:
+            raise _fail(str(e)) from e
+        ratio = (
+            wf.oos_sharpe / wf.is_sharpe
+            if wf.is_sharpe and wf.is_sharpe > 0 and wf.oos_sharpe is not None
+            else None
+        )
+        typer.echo(
+            f"walk-forward #{wf.id}: in-sample Sharpe {_fmt_num(wf.is_sharpe, 3)}, "
+            f"out-of-sample Sharpe {_fmt_num(wf.oos_sharpe, 3)} (ratio {_fmt_num(ratio)}), "
+            f"out-of-sample return {_fmt_pct(wf.oos_return)}"
+        )
+    finally:
+        reg.close()
+
+
+def _resolve_version(
+    ev: Evaluator,
+    reg: Registry,
+    target: str,
+    params: list[str] | None,
+    symbol: str | None,
+    tf: str | None,
+) -> VersionInfo:
+    """`#12` / `12` selects a stored version; a strategy name registers (or finds) one."""
+    t = target.lstrip("#")
+    if t.isdigit():
+        v = reg.get_version(int(t))
+        if v is None:
+            raise _fail(f"no version #{t}; see `incubator report`")
+        return v
+    cls = _strategy_or_exit(target)
+    try:
+        return ev.register(
+            cls,
+            _parse_params(params),
+            (symbol or cls.symbols[0]).upper(),
+            Timeframe.parse(tf or cls.timeframe),
+        )
+    except ValueError as e:
+        raise _fail(str(e)) from e
+
+
+def _print_gate(g: GateResult) -> None:
+    typer.echo(f"{g.gate} {'PASSED' if g.passed else 'FAILED'}")
+    for c in g.checks:
+        val = c.value
+        if isinstance(val, float):
+            shown: object = int(val) if val.is_integer() else _fmt_num(val, 4)
+        else:
+            shown = "n/a" if val is None else val
+        mark = "ok  " if c.passed else "FAIL"
+        typer.echo(
+            f"  [{mark}] {c.name}: {shown} (needs {c.threshold or '-'})"
+            + (f"  {c.detail}" if c.detail else "")
+        )
+
+
+@app.command("promote")
+def promote(
+    target: Annotated[str, typer.Argument(help="Strategy name, or a version id like 12")],
+    param: Annotated[list[str] | None, typer.Option("--param", "-p")] = None,
+    symbol: Annotated[str | None, typer.Option("--symbol", "-s")] = None,
+    tf: Annotated[str | None, typer.Option("--tf", "-t")] = None,
+    config: ConfigOpt = None,
+) -> None:
+    """Advance a strategy version one stage if the next gate passes."""
+    cfg = _setup(config)
+    ev, reg = _services(cfg)
+    try:
+        v = _resolve_version(ev, reg, target, param, symbol, tf)
+        typer.echo(f"{v.label} on {v.symbol} {v.timeframe}: stage {v.stage}")
+        try:
+            out = ev.promote(v.id, on_progress=lambda m: typer.echo(f"  .. {m}"))
+        except (ValueError, KeyError, RuntimeError, MissingDataError) as e:
+            raise _fail(str(e.args[0] if e.args else e)) from e
+        _print_gate(out.gate)
+        if out.promoted:
+            typer.echo(f"promoted {v.label}: {v.stage} -> {out.version.stage}")
+        else:
+            failed = ", ".join(c.name for c in out.gate.failed())
+            typer.echo(f"not promoted: {out.gate.gate} failed on {failed}", err=True)
+            raise typer.Exit(2)
+    finally:
+        reg.close()
+
+
+@app.command("retire")
+def retire(
+    version_id: Annotated[int, typer.Argument(help="Version id (see `incubator report`)")],
+    reason: Annotated[str, typer.Option(help="Why it is retired")] = "retired manually",
+    config: ConfigOpt = None,
+) -> None:
+    """Retire a strategy version. Its history is kept."""
+    cfg = _setup(config)
+    ev, reg = _services(cfg)
+    try:
+        try:
+            v = ev.retire(version_id, reason)
+        except KeyError as e:
+            raise _fail(str(e.args[0])) from e
+        typer.echo(f"{v.label} is now {v.stage}")
+    finally:
+        reg.close()
+
+
+@app.command("report")
+def report(
+    version_id: Annotated[
+        int | None, typer.Argument(help="Show one version in detail; omit for the leaderboard")
+    ] = None,
+    stage: Annotated[str | None, typer.Option(help="Only versions in this stage")] = None,
+    config: ConfigOpt = None,
+) -> None:
+    """Leaderboard of strategy versions, or the history of one version."""
+    cfg = _setup(config)
+    reg = Registry(cfg.registry.path)
+    try:
+        if version_id is None:
+            versions = reg.list_versions(stage=stage)
+            if not versions:
+                typer.echo("no strategy versions registered yet; run a backtest first")
+                return
+            typer.echo(
+                f"{'id':>4}  {'stage':<10} {'strategy':<20} {'symbol':<9}{'tf':<4} "
+                f"{'return':>8} {'sharpe':>7} {'dd':>7} {'trades':>6}  runs"
+            )
+            for vi in versions:
+                runs = reg.list_runs(version_id=vi.id)
+                ref = next((r for r in runs if r.purpose == "g1"), None) or (
+                    runs[0] if runs else None
+                )
+                m = ref.metrics if ref else {}
+                typer.echo(
+                    f"{vi.id:>4}  {vi.stage:<10} {vi.strategy + ' v' + vi.version:<20} "
+                    f"{vi.symbol:<9}{vi.timeframe:<4} {_fmt_pct(m.get('total_return')):>8} "
+                    f"{_fmt_num(m.get('sharpe')):>7} {_fmt_pct(m.get('max_drawdown')):>7} "
+                    f"{int(m.get('trades') or 0):>6}  {len(runs)}"
+                )
+            return
+        v = reg.get_version(version_id)
+        if v is None:
+            raise _fail(f"no version #{version_id}")
+        typer.echo(f"{v.label}  {v.symbol} {v.timeframe}  stage {v.stage}")
+        typer.echo(f"params: {v.params}")
+        typer.echo("stage history:")
+        for h in reg.stage_history(v.id):
+            typer.echo(f"  {_fmt_ts(h.ts)}  {h.from_stage or '-'} -> {h.to_stage}  ({h.reason})")
+        checks = reg.gate_checks(v.id)
+        if checks:
+            typer.echo("gate checks:")
+            for g in checks:
+                typer.echo(f"  {_fmt_ts(g.created_ts)}  ", nl=False)
+                _print_gate(g)
+        runs = reg.list_runs(version_id=v.id)
+        typer.echo(f"runs ({len(runs)}):")
+        for r in runs:
+            m = r.metrics
+            typer.echo(
+                f"  {r.id}  {r.kind:<8} {r.purpose:<16} {r.symbol:<9} "
+                f"{_fmt_ts(r.start_ts)[:10]}..{_fmt_ts(r.end_ts)[:10]}  "
+                f"return {_fmt_pct(m.get('total_return'))}  trades {r.n_trades}"
+            )
+    finally:
+        reg.close()
 
 
 def main() -> None:

@@ -14,8 +14,8 @@ Live trading is disabled in v1. The app refuses to load with
 |---|---|
 | 1. Foundation and data | done |
 | 2. Strategy SDK and backtester | done |
-| 3. Evaluation and registry | next |
-| 4. Dashboard | |
+| 3. Evaluation and registry | done |
+| 4. Dashboard | next |
 | 5. Paper trading on Bybit demo | |
 | 6. Hardening | |
 
@@ -94,6 +94,8 @@ Shipped example strategies: `ma_cross` (SMA crossover), `rsi_reversion`
 with a trailing stop). They are examples, not edges. With default parameters
 all three lose money on 2022–2026 BTCUSDT 1h, mostly to fees.
 
+Every backtest is stored in the registry (`--no-save` to skip it).
+
 ### How fills are simulated
 
 - **Timing.** On bar *t* the strategy sees only closed bars up to *t*. Its
@@ -134,6 +136,61 @@ all three lose money on 2022–2026 BTCUSDT 1h, mostly to fees.
 - **Hand-checked scenario.**
   [tests/test_backtest_scenario.py](tests/test_backtest_scenario.py) checks
   the engine against a hand-calculated 3-trade scenario to the cent.
+
+## Evaluation, registry and promotion
+
+```sh
+# Try many parameter sets in parallel (random search by default), best first
+uv run incubator sweep ma_cross -s BTCUSDT -t 1h --samples 200
+uv run incubator sweep ma_cross --method grid --points 4 -r fast=10:60 -r slow=100:400 -p allow_short=false
+
+# Walk-forward: tune on each train window, score on the next unseen window
+uv run incubator walkforward ma_cross -s BTCUSDT -t 1h
+
+# Move a candidate one stage forward if its gate passes (prints every check)
+uv run incubator promote ma_cross -p fast=40 -p slow=380 -p stop_atr=4.5
+uv run incubator promote 3            # by version id
+
+uv run incubator report               # leaderboard of all candidates
+uv run incubator report 3             # stage history, gate checks and runs of #3
+uv run incubator retire 3 --reason "drawdown too deep"
+```
+
+**Candidates.** A candidate is a strategy version with one parameter set:
+name + version + SHA of the source file + hash of the parameters. Editing the
+strategy file changes the hash, so results always map to the exact code that
+produced them. Promoting a candidate whose code changed since it was
+registered is refused.
+
+**Holdout.** The most recent 20% of each dataset (`evaluation.holdout_fraction`)
+is never used for sweeps, walk-forward or G1. Gate G2 uses it exactly once.
+
+**Walk-forward.** The tuning period is split into rolling windows (5 folds,
+train 3x the test length by default). On each fold, `wf_samples` random
+parameter sets are backtested on the train window, and the best one by
+`evaluation.objective` (default Sharpe; sets with fewer than `min_trades`
+trades are not ranked) is run on the following test window. The test
+windows are stitched into one out-of-sample equity curve.
+
+**Stages and gates.** `backtest → validation → paper → live`, plus `retired`.
+Thresholds are in `config/default.yaml` under `gates:` and are starting
+values to tune, not proven targets.
+
+| Gate | Checks (all must pass) |
+|---|---|
+| G1 backtest → validation | on the tuning period: ≥ 100 trades, ≥ 2 years of data, return > 0, profit factor ≥ 1.2, max drawdown ≤ 25% |
+| G2 validation → paper | walk-forward out-of-sample Sharpe ≥ 50% of in-sample; holdout return > 0; return > 0 with fees doubled; profitable on ≥ 2 symbols with the same parameters |
+| G3 paper → live | owner decision; disabled in v1 |
+
+G2 reuses the latest walk-forward of the strategy version on the same symbol
+and timeframe, or runs one. Every gate check, every run it needed and every
+stage change is stored, so `report` (and the dashboard) shows why a
+candidate moved or did not.
+
+The registry is SQLite at `data/registry.db` (WAL mode, so the CLI,
+dashboard and paper runner can use it at the same time). Its tables:
+strategies, versions, runs, trades, equity_points, sweeps, sweep_points,
+walkforwards, gate_checks, stage_history, alerts.
 
 ## Writing a strategy
 
@@ -217,8 +274,9 @@ incubator/
   sdk/         Strategy base class, Context, indicators, discovery
   strategies/  one file per strategy
   backtest/    engine, SimBroker, cost config, look-ahead checker
-  evaluation/  metrics (sweeps, walk-forward and gates come in Milestone 3)
-  paper/ risk/ registry/ dashboard/   (later milestones)
+  evaluation/  metrics, market splits, sweeps, walk-forward, gates, service
+  registry/    SQLite schema and repository (versions, runs, sweeps, gates)
+  paper/ risk/ dashboard/   (later milestones)
   cli.py
 tests/
 config/default.yaml
