@@ -65,6 +65,15 @@ gates:
   g2_fee_multiplier: 2.0      # must stay profitable with fees doubled
   g2_min_symbols: 2           # profitable on at least this many symbols, same params
   g2_symbols: null            # null = data.symbols
+  # Consistency over the whole history, per symbol (passes on g2_min_symbols
+  # symbols, the version's own symbol included):
+  g2_min_profitable_quarters: 0.60  # share of calendar quarters with a profit
+  g2_max_quarter_profit_share: 0.30 # no quarter supplies more of the total profit
+  g2_worst_quarter: -0.10           # no quarter loses more
+  g2_min_regime_return: -0.02       # each market type (up/down/sideways) returns at least
+  g2_regime_window_days: 30         # market type = the symbol's trailing return over this
+  g2_regime_threshold: 0.10         #   above +10% up, below -10% down, else sideways
+  g2_regime_min_days: 30            # a market type with fewer days is shown, not judged
 
 paper:
   # Virtual capital each paper strategy trades with (its own sub-ledger).

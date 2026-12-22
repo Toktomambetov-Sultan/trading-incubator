@@ -109,3 +109,87 @@ def test_default_objective_is_consistency() -> None:
     from incubator.core.config import EvaluationConfig
 
     assert EvaluationConfig().objective == "consistency"
+
+
+# ---------- market types and scorecard ----------
+
+from incubator.core.config import GatesConfig  # noqa: E402
+from incubator.evaluation.consistency import label_market_types, scorecard  # noqa: E402
+
+DAY = 86_400_000
+
+
+def daily_candles(closes: list[float], start: str = "2023-01-01") -> pd.DataFrame:
+    ts = pd.date_range(start, periods=len(closes), freq="1D").as_unit("ms").asi8
+    return pd.DataFrame({"ts": ts, "close": closes})
+
+
+def ms(day: str) -> int:
+    return int(pd.Timestamp(day).value // 1_000_000)
+
+
+def test_market_type_labels() -> None:
+    closes = (
+        [100.0] * 30
+        + list(np.linspace(100, 125, 31)[1:])  # days 30-59 rise to 125
+        + list(np.linspace(125, 90, 31)[1:])  # days 60-89 fall to 90
+        + [90.0] * 40  # days 90-129 flat
+    )
+    lab = label_market_types(daily_candles(closes))
+    day = lambda n: pd.Timestamp("2023-01-01") + pd.Timedelta(days=n)  # noqa: E731
+    assert lab.index[0] == day(30)  # needs a full 30-day window
+    assert lab[day(59)] == "up"
+    assert lab[day(89)] == "down"
+    assert lab[day(125)] == "sideways"
+
+
+def flat_candles(ts: np.ndarray, price: float = 100.0) -> pd.DataFrame:
+    return pd.DataFrame({"ts": ts, "close": np.full(len(ts), price)})
+
+
+def test_scorecard_passes_steady_and_fails_spiky() -> None:
+    cfg = GatesConfig()
+    good = scorecard("BTCUSDT", TS, STEADY, 1000.0, flat_candles(TS), ms("2024-07-01"), cfg)
+    assert good.passed, [c for c in good.checks if not c.passed]
+    bad = scorecard("BTCUSDT", TS, SPIKY, 1000.0, flat_candles(TS), ms("2024-07-01"), cfg)
+    assert not bad.passed
+    failed = {c.name for c in bad.checks if not c.passed}
+    assert {"profitable quarters", "top quarter share"} <= failed
+
+
+def test_flat_through_downtrend_passes_market_type() -> None:
+    falling = pd.DataFrame({"ts": TS, "close": 100.0 * 0.9996 ** np.arange(len(TS))})
+    card = scorecard("BTCUSDT", TS, FLAT, 1000.0, falling, ms("2024-07-01"), GatesConfig())
+    down = next(m for m in card.market_types if m.label == "down")
+    assert down.judged and down.passed and down.ret == pytest.approx(0.0)
+    assert next(c for c in card.checks if c.name == "market type down").passed
+
+
+def test_market_type_with_few_days_is_reported_not_judged() -> None:
+    # flat, then a 12% drop over 20 days: the trailing 30-day return is below -10%
+    # on only ~17 days
+    closes = np.full(len(TS), 100.0)
+    i0 = int((ms("2023-06-01") - TS[0]) // H)
+    i1 = i0 + 20 * 24
+    closes[i0:i1] = np.linspace(100, 88, i1 - i0)
+    closes[i1:] = 88.0
+    card = scorecard(
+        "BTCUSDT",
+        TS,
+        STEADY,
+        1000.0,
+        pd.DataFrame({"ts": TS, "close": closes}),
+        ms("2024-07-01"),
+        GatesConfig(),
+    )
+    down = next(m for m in card.market_types if m.label == "down")
+    assert down.days < 30 and down.judged is False and down.passed is None
+    assert all(c.name != "market type down" for c in card.checks)
+
+
+def test_scorecard_marks_holdout_quarters() -> None:
+    card = scorecard(
+        "BTCUSDT", TS, STEADY, 1000.0, flat_candles(TS), ms("2024-07-01"), GatesConfig()
+    )
+    flags = [q["holdout"] for q in card.quarters]
+    assert flags == [False] * 6 + [True] * 2

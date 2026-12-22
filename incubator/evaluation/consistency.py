@@ -10,10 +10,14 @@ from __future__ import annotations
 import statistics
 from collections.abc import Sequence
 from dataclasses import dataclass
-from typing import Literal
+from typing import Any, Literal
 
 import numpy as np
 import pandas as pd
+from pydantic import BaseModel
+
+from incubator.core.config import GatesConfig
+from incubator.registry.repo import GateCheck
 
 DAY_MS = 86_400_000
 QUARTERS_FROM_DAYS = 180  # "auto": quarters when the span covers at least this many days
@@ -100,3 +104,134 @@ def period_stats(buckets: Sequence[Bucket]) -> dict[str, float | None]:
         "median_period": statistics.median(rets),
         "consistency": consistency_score(rets, top),
     }
+
+
+# ---------- market types ----------
+
+
+def label_market_types(
+    candles: pd.DataFrame, window_days: int = 30, threshold: float = 0.10
+) -> pd.Series:
+    """Label each UTC day of the symbol by its trailing `window_days` return:
+    "up" above +threshold, "down" below -threshold, else "sideways". Days before
+    a full window are dropped. Index: day (naive UTC midnight)."""
+    close = pd.Series(
+        candles["close"].to_numpy(dtype="float64"),
+        index=pd.to_datetime(candles["ts"].to_numpy(dtype="int64"), unit="ms"),
+    )
+    daily = close.resample("1D").last().dropna()
+    trailing = (daily / daily.shift(window_days) - 1).dropna()
+    labels = np.where(
+        trailing > threshold, "up", np.where(trailing < -threshold, "down", "sideways")
+    )
+    return pd.Series(labels, index=trailing.index, name="market_type")
+
+
+class MarketTypeResult(BaseModel):
+    label: str
+    days: int
+    ret: float
+    judged: bool
+    passed: bool | None
+
+
+class Scorecard(BaseModel):
+    symbol: str
+    quarters: list[dict[str, Any]]  # start_ts, end_ts, ret, pnl, holdout
+    stats: dict[str, float | None]
+    market_types: list[MarketTypeResult]
+    checks: list[GateCheck]
+    passed: bool
+
+
+def _daily_returns(ts: np.ndarray, equity: np.ndarray, initial: float) -> pd.Series:
+    eq = pd.Series(
+        np.asarray(equity, dtype="float64"),
+        index=pd.to_datetime(np.asarray(ts, dtype="int64"), unit="ms"),
+    )
+    daily = eq.resample("1D").last().dropna()
+    prev = daily.shift(1)
+    prev.iloc[0] = initial
+    return daily / prev - 1
+
+
+def scorecard(
+    symbol: str,
+    ts: np.ndarray,
+    equity: np.ndarray,
+    initial: float,
+    candles: pd.DataFrame,
+    holdout_start_ts: int,
+    cfg: GatesConfig,
+) -> Scorecard:
+    """Quarterly and market-type consistency of one backtest (gate G2)."""
+    buckets = period_buckets(ts, equity, initial, "quarter")
+    stats = period_stats(buckets)
+    quarters = [
+        {
+            "start_ts": b.start_ts,
+            "end_ts": b.end_ts,
+            "ret": b.ret,
+            "pnl": b.pnl,
+            "holdout": b.end_ts > holdout_start_ts,
+        }
+        for b in buckets
+    ]
+    prof, top, worst = (
+        stats["profitable_periods"],
+        stats["top_period_share"],
+        stats["worst_period"],
+    )
+    checks = [
+        GateCheck(
+            name="profitable quarters",
+            passed=prof is not None and prof >= cfg.g2_min_profitable_quarters,
+            value=prof,
+            threshold=f">= {cfg.g2_min_profitable_quarters:g}",
+            detail=f"{len(buckets)} quarters",
+        ),
+        GateCheck(
+            name="top quarter share",
+            passed=top is not None and top <= cfg.g2_max_quarter_profit_share,
+            value=top,
+            threshold=f"<= {cfg.g2_max_quarter_profit_share:g}",
+            detail="" if top is not None else "total profit is not positive",
+        ),
+        GateCheck(
+            name="worst quarter",
+            passed=worst is not None and worst >= cfg.g2_worst_quarter,
+            value=worst,
+            threshold=f">= {cfg.g2_worst_quarter:g}",
+        ),
+    ]
+    labels = label_market_types(candles, cfg.g2_regime_window_days, cfg.g2_regime_threshold)
+    rets = _daily_returns(ts, equity, initial)
+    joined = pd.concat([rets.rename("ret"), labels], axis=1, join="inner")
+    types: list[MarketTypeResult] = []
+    for label in ("up", "down", "sideways"):
+        r = joined.loc[joined["market_type"] == label, "ret"]
+        days = len(r)
+        ret = float((1 + r).prod() - 1) if days else 0.0
+        judged = days >= cfg.g2_regime_min_days
+        passed = (ret >= cfg.g2_min_regime_return) if judged else None
+        types.append(
+            MarketTypeResult(label=label, days=days, ret=ret, judged=judged, passed=passed)
+        )
+        if judged:
+            checks.append(
+                GateCheck(
+                    name=f"market type {label}",
+                    passed=bool(passed),
+                    value=ret,
+                    threshold=f">= {cfg.g2_min_regime_return:g}",
+                    detail=f"{days} days",
+                )
+            )
+    return Scorecard(
+        symbol=symbol,
+        quarters=quarters,
+        stats=stats,
+        market_types=types,
+        checks=checks,
+        passed=all(c.passed for c in checks),
+    )

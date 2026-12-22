@@ -99,6 +99,15 @@ class GatesConfig(BaseModel):
     g2_fee_multiplier: float = 2.0
     g2_min_symbols: int = 2
     g2_symbols: list[str] | None = None  # None = data.symbols
+    # consistency over time (whole history, per symbol): calendar quarters
+    g2_min_profitable_quarters: float = 0.60
+    g2_max_quarter_profit_share: float = 0.30
+    g2_worst_quarter: float = -0.10
+    # market types: each day labelled by the symbol's trailing return
+    g2_min_regime_return: float = -0.02
+    g2_regime_window_days: int = 30
+    g2_regime_threshold: float = 0.10
+    g2_regime_min_days: int = 30
 
     @field_validator("g2_symbols")
     @classmethod
