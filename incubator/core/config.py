@@ -74,9 +74,10 @@ class EvaluationConfig(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
     holdout_fraction: float = Field(default=0.2, ge=0, lt=1)
-    objective: Literal["sharpe", "sortino", "calmar", "total_return", "cagr", "profit_factor"] = (
-        "sharpe"
-    )
+    # consistency (default): steady across calendar periods; see evaluation/consistency.py
+    objective: Literal[
+        "consistency", "sharpe", "sortino", "calmar", "total_return", "cagr", "profit_factor"
+    ] = "consistency"
     min_trades: int = Field(default=10, ge=0)  # a sweep point with fewer trades is not ranked
     workers: int | None = Field(default=None, ge=1)  # None = CPU count - 1
     wf_folds: int = Field(default=5, ge=1)

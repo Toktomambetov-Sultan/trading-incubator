@@ -13,6 +13,7 @@ import numpy as np
 
 from incubator.core.models import Trade
 from incubator.core.timeframes import Timeframe
+from incubator.evaluation.consistency import period_buckets, period_stats
 
 YEAR_MS = 365 * 24 * 3_600_000
 
@@ -66,7 +67,9 @@ def compute_metrics(
     wins, losses = pnl[pnl > 0], pnl[pnl < 0]
     profit_factor = wins.sum() / -losses.sum() if len(losses) else math.nan
 
+    consistency = period_stats(period_buckets(ts, equity, initial_capital))
     return {
+        **consistency,
         "total_return": total_return,
         "cagr": _none_if_bad(cagr),
         "max_drawdown": mdd,

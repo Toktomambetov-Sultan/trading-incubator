@@ -37,9 +37,11 @@ registry:
 evaluation:
   # The most recent share of bars that tuning never sees (used once, by gate G2).
   holdout_fraction: 0.2
-  # What sweeps and walk-forward maximise: sharpe, sortino, calmar,
-  # total_return, cagr or profit_factor.
-  objective: sharpe
+  # What sweeps and walk-forward maximise: consistency (steady across calendar
+  # quarters, or months for windows under ~6 months; one quarter carrying the
+  # profit is penalised), sharpe, sortino, calmar, total_return, cagr or
+  # profit_factor. The walk-forward OOS/IS ratio in gate G2 always uses Sharpe.
+  objective: consistency
   # Sweep points with fewer trades than this are not ranked.
   min_trades: 10
   # Parallel worker processes; null = number of CPUs minus one.
