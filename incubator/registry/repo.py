@@ -435,6 +435,23 @@ class Registry:
                 )
             return SweepInfo.model_validate(row, from_attributes=True)
 
+    def sweep_sharpes(self, strategy: str, symbol: str, timeframe: str) -> list[float]:
+        """Annualised Sharpe of every sweep point tried for this strategy on this
+        symbol and timeframe (the trials for the deflated Sharpe ratio)."""
+        q = (
+            select(SweepPointRow.metrics)
+            .join(SweepRow, SweepPointRow.sweep_id == SweepRow.id)
+            .where(
+                SweepRow.strategy == strategy,
+                SweepRow.symbol == symbol,
+                SweepRow.timeframe == timeframe,
+                SweepPointRow.error.is_(None),
+            )
+        )
+        with self.session() as s:
+            vals = [m.get("sharpe") for m in s.scalars(q)]
+        return [float(v) for v in vals if v is not None]
+
     def list_sweeps(self, *, strategy: str | None = None) -> list[SweepInfo]:
         q = select(SweepRow).order_by(SweepRow.id.desc())
         if strategy:
