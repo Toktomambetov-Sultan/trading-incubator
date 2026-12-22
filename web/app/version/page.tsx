@@ -3,6 +3,7 @@
 import { useSearchParams } from "next/navigation";
 import { Suspense } from "react";
 
+import { ConsistencyPanel } from "@/components/consistency";
 import { RunView } from "@/components/run-view";
 import { Loading, Num, Pass, RunLink, StageBadge } from "@/components/ui";
 import { type VersionDetail, useApi } from "@/lib/api";
@@ -79,6 +80,17 @@ function VersionPage() {
               </div>
             </section>
           </div>
+
+          <section className="section">
+            <h2>Consistency and robustness</h2>
+            {v.robustness ? (
+              <ConsistencyPanel report={v.robustness} symbol={v.symbol} />
+            ) : (
+              <p className="muted">
+                Not checked yet. Run <span className="mono">incubator robustness {v.id}</span> (gate G2 runs it too).
+              </p>
+            )}
+          </section>
 
           <section className="section">
             <h2>Runs ({v.runs.length})</h2>

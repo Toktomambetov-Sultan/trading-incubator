@@ -137,6 +137,7 @@ def create_app(cfg: AppConfig, *, serve_web: bool = True) -> FastAPI:
             "stage_history": [h.model_dump() for h in registry.stage_history(v.id)],
             "gate_checks": [g.model_dump() for g in registry.gate_checks(v.id)],
             "runs": [r.model_dump() for r in registry.list_runs(version_id=v.id)],
+            "robustness": registry.latest_robustness(v.id),
         }
 
     @app.get("/api/runs")

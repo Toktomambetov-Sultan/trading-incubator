@@ -118,3 +118,20 @@ def test_downsampling_keeps_extremes() -> None:
     assert k == 4 and len(out) == 250
     assert out["high"].iloc[0] == df["high"].iloc[:4].max()
     assert out["close"].iloc[-1] == df["close"].iloc[-1]
+
+
+def test_version_detail_includes_robustness(client: TestClient, tmp_path: Path) -> None:
+    vid = client.get("/api/versions").json()[0]["id"]
+    assert client.get(f"/api/versions/{vid}").json()["robustness"] is None
+    reg = Registry(tmp_path / "reg.db")
+    reg.save_robustness(
+        vid,
+        {
+            "version_id": vid,
+            "scorecards": {"BTCUSDT": {"symbol": "BTCUSDT", "quarters": [], "checks": []}},
+            "checks": [{"name": "deflated Sharpe", "passed": True, "value": 0.95}],
+        },
+    )
+    reg.close()
+    rob = client.get(f"/api/versions/{vid}").json()["robustness"]
+    assert "BTCUSDT" in rob["scorecards"] and rob["checks"]

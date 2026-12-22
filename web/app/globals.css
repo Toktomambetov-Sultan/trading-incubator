@@ -121,3 +121,10 @@ label { display: inline-flex; gap: 6px; align-items: center; color: var(--text-2
 .card table td:not(:last-child) { white-space: nowrap; }
 .card { min-width: 0; overflow-wrap: anywhere; }
 .kill { display: flex; flex-wrap: wrap; gap: 10px 16px; align-items: center; padding: 12px 16px; border: 1px solid var(--critical); border-radius: var(--radius); }
+
+/* consistency panel legend */
+.legend { display: flex; flex-wrap: wrap; gap: 6px 16px; font-size: 12px; }
+.legend span { display: inline-flex; align-items: center; gap: 6px; }
+.sw { display: inline-block; width: 12px; height: 12px; border-radius: 3px; }
+.sw-hatch { background-image: repeating-linear-gradient(45deg, transparent 0 3px, var(--surface) 3px 5px) !important; }
+details > summary { cursor: pointer; }

@@ -109,7 +109,32 @@ export type Run = {
   config?: Record<string, unknown>;
 };
 
-export type VersionDetail = Version & { stage_history: StageChange[]; gate_checks: GateResult[]; runs: Run[] };
+export type Quarter = { start_ts: number; end_ts: number; ret: number; pnl: number; holdout: boolean };
+export type MarketTypeResult = { label: string; days: number; ret: number; judged: boolean; passed: boolean | null };
+export type Scorecard = {
+  symbol: string;
+  quarters: Quarter[];
+  stats: Record<string, number | null>;
+  market_types: MarketTypeResult[];
+  checks: GateCheck[];
+  passed: boolean;
+};
+export type NeighbourResult = { params: Record<string, unknown>; changed: string; total_return: number | null; objective: number | null };
+export type RobustnessReport = {
+  version_id: number;
+  created_ts: number;
+  scorecards: Record<string, Scorecard>;
+  deflated_sharpe: number | null;
+  trials: number;
+  neighbours: NeighbourResult[];
+  chosen_objective: number | null;
+  mc_drawdown_median: number;
+  mc_drawdown_p95: number;
+  checks: GateCheck[];
+  passed: boolean;
+  passing_symbols: string[];
+};
+export type VersionDetail = Version & { stage_history: StageChange[]; gate_checks: GateResult[]; runs: Run[]; robustness: RobustnessReport | null };
 
 export type Trade = {
   symbol: string;
