@@ -140,3 +140,33 @@ def test_long_pays_positive_funding() -> None:
         [FLAT, FLAT, FLAT, FLAT], {0: [OrderIntent(side="buy", qty=10)]}, cfg=cfg, funding=funding
     )
     assert r.trades[0].funding == pytest.approx(-10 * 100 * 0.001)
+
+
+def test_entry_ts_set_on_open_kept_on_add_reset_on_flat_and_flip() -> None:
+    seen: list[int] = []
+
+    class Recorder(Script):
+        def on_bar(self, bar, ctx):  # type: ignore[no-untyped-def]
+            seen.append(ctx.position.entry_ts)
+            return super().on_bar(bar, ctx)
+
+    bars = [FLAT] * 9
+    schedule = {
+        0: [OrderIntent(side="buy", qty=1)],  # fills at bar 1
+        2: [OrderIntent(side="buy", qty=1)],  # add at bar 3
+        4: [OrderIntent(side="sell", qty=4)],  # flip at bar 5
+        6: [OrderIntent(side="buy", qty=2)],  # flat at bar 7
+    }
+    run_backtest(
+        Recorder(schedule),
+        frame(bars),
+        symbol="BTCUSDT",
+        timeframe=Timeframe.H1,
+        instrument=instrument(),
+        cfg=NOFEE,
+    )
+    h = Timeframe.H1.ms
+    assert seen[0] == 0
+    assert seen[1] == seen[3] == seen[4] == T0 + 1 * h  # open at bar 1, kept after add
+    assert seen[5] == seen[6] == T0 + 5 * h  # flip resets it
+    assert seen[7] == seen[8] == 0  # flat

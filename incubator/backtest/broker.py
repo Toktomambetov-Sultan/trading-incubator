@@ -119,6 +119,7 @@ class SimBroker:
             entry_price=self._entry,
             stop_loss=self._sl,
             take_profit=self._tp,
+            entry_ts=self._trade.entry_ts if (self._trade and self._qty != 0) else 0,
         )
 
     @property

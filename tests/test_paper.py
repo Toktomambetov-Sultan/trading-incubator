@@ -531,3 +531,13 @@ def test_run_loop_trades_on_streamed_bars_and_stops_on_kill(env: dict[str, Any])
     assert reason.startswith("kill switch")
     assert ex.positions["BTCUSDT"].qty == 0
     assert killsw.runner_alive(reg) is None
+
+
+def test_ledger_entry_ts_survives_state_and_resets_on_flip() -> None:
+    led = Ledger(symbol="BTCUSDT", capital=1000, qty_step=0.001, bar_ms=H)
+    led.apply_fill("buy", 0.1, 100, 0.0, T0, "order")
+    assert Ledger.from_state(led.to_state()).position.entry_ts == T0
+    led.apply_fill("sell", 0.2, 101, 0.0, T0 + H, "order")  # flip
+    assert led.position.entry_ts == T0 + H
+    led.apply_fill("buy", 0.1, 100, 0.0, T0 + 2 * H, "order")
+    assert led.position.entry_ts == 0

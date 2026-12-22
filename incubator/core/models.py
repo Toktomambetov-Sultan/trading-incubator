@@ -179,6 +179,7 @@ class Position(BaseModel):
     entry_price: float = 0.0
     stop_loss: float | None = None
     take_profit: float | None = None
+    entry_ts: int = 0  # when the current position was opened (or flipped); 0 = flat
 
     @property
     def is_flat(self) -> bool:

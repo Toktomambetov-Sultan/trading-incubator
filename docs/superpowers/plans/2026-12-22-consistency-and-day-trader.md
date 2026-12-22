@@ -75,16 +75,18 @@ These are the five cases most likely to bite a user that no task tests by defaul
 
 ```python
 # tests/test_broker.py
-def test_entry_ts_set_on_open_kept_on_add_reset_on_flat_and_flip(): ...
+def test_entry_ts_set_on_open_kept_on_add_reset_on_flat_and_flip():
+    ...
     # open at bar 1 -> entry_ts == ts[1]; add at bar 3 -> still ts[1];
     # flip at bar 5 -> ts[5]; close at bar 7 -> 0
+
 
 # tests/test_paper.py
 def test_ledger_entry_ts_survives_state_and_resets_on_flip():
     led = Ledger(symbol="BTCUSDT", capital=1000, qty_step=0.001, bar_ms=H)
     led.apply_fill("buy", 0.1, 100, 0.0, T0, "signal")
     assert Ledger.from_state(led.to_state()).position.entry_ts == T0
-    led.apply_fill("sell", 0.2, 101, 0.0, T0 + H, "signal")   # flip
+    led.apply_fill("sell", 0.2, 101, 0.0, T0 + H, "signal")  # flip
     assert led.position.entry_ts == T0 + H
     led.apply_fill("buy", 0.1, 100, 0.0, T0 + 2 * H, "signal")
     assert led.position.entry_ts == 0
@@ -133,21 +135,32 @@ Write the broker test body using the existing broker test helpers in `tests/test
 - [ ] **Step 1: Write failing tests** in `tests/test_consistency.py`. Use synthetic hourly equity over 2023-01-01 to 2024-12-31:
 
 ```python
-def test_quarters_and_partial_quarter_dropped():   # start 2023-02-20: Q1 partial (<50%) dropped
-    b = period_buckets(ts, eq, 1000.0, "quarter"); assert b[0].start_ts == Q2_2023 and len(b) == 7
+def test_quarters_and_partial_quarter_dropped():  # start 2023-02-20: Q1 partial (<50%) dropped
+    b = period_buckets(ts, eq, 1000.0, "quarter")
+    assert b[0].start_ts == Q2_2023 and len(b) == 7
+
+
 def test_steady_beats_spiky_with_same_total():
     # steady: +2% every quarter; spiky: +17.2% in one quarter, 0 elsewhere (same final equity)
     assert period_stats(steady)["consistency"] > period_stats(spiky)["consistency"]
     assert period_stats(spiky)["top_period_share"] == pytest.approx(1.0)
-def test_idle_is_not_rewarded():                    # flat equity
+
+
+def test_idle_is_not_rewarded():  # flat equity
     s = period_stats(period_buckets(ts, flat, 1000.0))
     assert s["profitable_periods"] == 0 and s["consistency"] < period_stats(steady)["consistency"]
+
+
 def test_top_share_fails_when_total_profit_not_positive():
     assert period_stats(losing)["top_period_share"] is None
+
+
 def test_short_window_uses_months_and_tiny_window_is_unranked():
-    assert len(period_buckets(ts_90_days, eq, 1000.0)) == 3        # auto -> months
+    assert len(period_buckets(ts_90_days, eq, 1000.0)) == 3  # auto -> months
     assert period_stats(period_buckets(ts_10_days, eq, 1000.0))["consistency"] is None
-def test_compute_metrics_includes_consistency_keys(): ...           # keys present on a real backtest
+
+
+def test_compute_metrics_includes_consistency_keys(): ...  # keys present on a real backtest
 def test_sweep_ranks_by_consistency():
     assert score({"trades": 50, "consistency": 0.01}, "consistency", 10) == 0.01
     assert score({"trades": 50, "consistency": None}, "consistency", 10) == -math.inf

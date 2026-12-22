@@ -64,6 +64,7 @@ class Ledger:
             entry_price=self.entry,
             stop_loss=self.stop_loss,
             take_profit=self.take_profit,
+            entry_ts=self.trade.entry_ts if (self.trade and self.qty != 0) else 0,
         )
 
     def equity(self, price: float) -> float:
