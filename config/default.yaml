@@ -11,7 +11,7 @@ data:
   category: linear
   # Default datasets for `incubator data fetch` with no --symbol/--tf.
   # Every symbol is fetched for every timeframe listed.
-  symbols: [BTCUSDT, ETHUSDT]
+  symbols: [BTCUSDT, ETHUSDT, SOLUSDT]
   timeframes: [1h, 15m]
   # First date to download when a dataset is empty (UTC).
   since: "2022-01-01"

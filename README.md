@@ -18,6 +18,7 @@ Live trading is disabled in v1. The app refuses to load with
 | 4. Dashboard | done |
 | 5. Paper trading on Bybit demo | done (48-hour demo soak pending a Read-Write demo key) |
 | 6. Hardening | done |
+| Consistency gate, short-term strategies, paper deployments | done (see below) |
 
 ## Setup
 
@@ -34,7 +35,7 @@ Candles come from Bybit's public V5 API (`/v5/market/kline`). No API key is
 needed, and the client used for this cannot place orders.
 
 ```sh
-# Download every dataset in config/default.yaml (BTCUSDT and ETHUSDT on 1h and 15m from 2022-01-01)
+# Download every dataset in config/default.yaml (BTCUSDT, ETHUSDT and SOLUSDT on 1h and 15m from 2022-01-01)
 uv run incubator data fetch
 
 # Or choose symbols, timeframes and start date (options can be repeated)
@@ -94,6 +95,29 @@ Shipped example strategies: `ma_cross` (SMA crossover), `rsi_reversion`
 with a trailing stop). They are examples, not edges. With default parameters
 all three lose money on 2022–2026 BTCUSDT 1h, mostly to fees.
 
+Short-term strategies (15m bars, every trade closed within `max_hold_hours`,
+72 h at most, by a time stop):
+
+- `day_breakout`: each UTC day, the high and low of the first `range_hours`
+  form a range; the day's first close beyond it (plus `buffer_atr` ATRs) opens
+  a trade that way if it agrees with the `trend_ema`. Stop: the tighter of the
+  other side of the range and `stop_atr` ATRs. Take-profit at `target_r` times
+  the risk, optional ATR trailing stop.
+- `trend_pullback`: in a trend (fast EMA above or below the slow EMA), wait for
+  a pullback bar (close back to the fast EMA, or RSI past `rsi_entry`), then
+  enter when price closes back with the trend. Stop: the wider of the swing
+  extreme over `swing_bars` and `stop_atr` ATRs, then an ATR trailing stop.
+
+```sh
+uv run incubator sweep day_breakout -s BTCUSDT -t 15m --samples 120
+uv run incubator walkforward trend_pullback -s BTCUSDT -t 15m
+```
+
+On BTCUSDT 15m 2022–2025 (tuning period), no parameter set of either one is
+profitable after costs (best of 120: −26% and −27%). Before costs the best
+`trend_pullback` set makes +114%: at this trade frequency taker fees and
+slippage are the main obstacle, not the signal.
+
 Every backtest is stored in the registry (`--no-save` to skip it).
 
 ### How fills are simulated
@@ -151,6 +175,10 @@ uv run incubator walkforward ma_cross -s BTCUSDT -t 1h
 uv run incubator promote ma_cross -p fast=40 -p slow=380 -p stop_atr=4.5
 uv run incubator promote 3            # by version id
 
+# Consistency and robustness report of a candidate (quarters, market types,
+# deflated Sharpe, neighbours, Monte Carlo); it never changes the stage
+uv run incubator robustness 3
+
 uv run incubator report               # leaderboard of all candidates
 uv run incubator report 3             # stage history, gate checks and runs of #3
 uv run incubator retire 3 --reason "drawdown too deep"
@@ -168,9 +196,18 @@ is never used for sweeps, walk-forward or G1. Gate G2 uses it exactly once.
 **Walk-forward.** The tuning period is split into rolling windows (5 folds,
 train 3x the test length by default). On each fold, `wf_samples` random
 parameter sets are backtested on the train window, and the best one by
-`evaluation.objective` (default Sharpe; sets with fewer than `min_trades`
-trades are not ranked) is run on the following test window. The test
-windows are stitched into one out-of-sample equity curve.
+`evaluation.objective` (sets with fewer than `min_trades` trades are not
+ranked) is run on the following test window. The test windows are stitched
+into one out-of-sample equity curve.
+
+**Objective.** Sweeps and walk-forward rank parameter sets by
+`evaluation.objective`. The default, `consistency`, rewards results that are
+spread over time rather than earned in one season: with the median quarterly
+return m (monthly when the period is under 180 days), the share p of
+profitable quarters and the largest quarter's share of the total profit, it is
+`m · p · min(1, 0.30 / top share)` when m > 0, and `m − (1 − p)` otherwise.
+`sharpe`, `sortino`, `calmar`, `return` and `profit_factor` are still
+available.
 
 **Stages and gates.** `backtest → validation → paper → live`, plus `retired`.
 Thresholds are in `config/default.yaml` under `gates:` and are starting
@@ -179,8 +216,28 @@ values to tune, not proven targets.
 | Gate | Checks (all must pass) |
 |---|---|
 | G1 backtest → validation | on the tuning period: ≥ 100 trades, ≥ 2 years of data, return > 0, profit factor ≥ 1.2, max drawdown ≤ 25% |
-| G2 validation → paper | walk-forward out-of-sample Sharpe ≥ 50% of in-sample; holdout return > 0; return > 0 with fees doubled; profitable on ≥ 2 symbols with the same parameters |
+| G2 validation → paper | walk-forward out-of-sample Sharpe ≥ 50% of in-sample; holdout return > 0; return > 0 with fees doubled; profitable on ≥ 2 symbols with the same parameters; and the consistency and robustness checks below |
 | G3 paper → live | owner decision; disabled in v1 |
+
+**Consistency and robustness (part of G2).** A strategy should work in every
+kind of market, not in one lucky season. G2 backtests the whole history on the
+candidate's own symbol and on every symbol in `gates.g2_symbols` (default:
+`data.symbols`) and scores each one:
+
+| Check | Default |
+|---|---|
+| profitable quarters | ≥ 60% of UTC calendar quarters |
+| top quarter share | no quarter brings more than 30% of the total profit |
+| worst quarter | no quarter loses more than 10% |
+| market types | the return in up, down and sideways days (trailing 30-day return beyond ±10%) is ≥ −2% in each type with ≥ 30 days |
+| consistent symbols | ≥ `g2_min_symbols` symbols pass all of the above, the own symbol included |
+| deflated Sharpe | ≥ 0.90: the Sharpe ratio is still significant after counting every parameter set tried on this strategy, symbol and timeframe (Bailey & López de Prado) |
+| neighbours | ≥ 70% of parameter sets one step away are profitable, and their median objective is ≥ 50% of the chosen set's |
+| Monte Carlo drawdown | the 95th percentile drawdown over 1000 reshuffles of the trade order is ≤ 35% |
+
+`incubator robustness <id>` prints the same report without promoting, and the
+version page of the dashboard shows it as quarterly bars per symbol (hatched
+bars are the holdout), a market-type table and the other checks.
 
 G2 reuses the latest walk-forward of the strategy version on the same symbol
 and timeframe, or runs one. Every gate check, every run it needed and every
@@ -190,7 +247,17 @@ candidate moved or did not.
 The registry is SQLite at `data/registry.db` (WAL mode, so the CLI,
 dashboard and paper runner can use it at the same time). Its tables:
 strategies, versions, runs, trades, equity_points, sweeps, sweep_points,
-walkforwards, gate_checks, stage_history, alerts.
+walkforwards, gate_checks, stage_history, robustness_reports, alerts, and
+the paper tables (paper_deployments, paper_strategies, paper_orders,
+paper_fills, control).
+
+**Upgrading an older registry.** Paper state from before deployments (one row
+per version) is migrated automatically when its tables are empty; each version
+in stage paper gets a deployment on its own symbol. If they hold state, the
+registry refuses to open: finish with the previous release first (`incubator
+kill`, then `paper reset` for each version). Back up with
+`sqlite3 data/registry.db ".backup data/registry.backup.db"`, not a file
+copy: the newest writes can sit in `registry.db-wal`.
 
 ## Dashboard
 
@@ -261,8 +328,11 @@ or the account it reaches is not the demo account.
 ### Running
 
 ```sh
-uv run incubator paper start              # every version in stage paper
-uv run incubator paper start -v 1 -v 4    # only these versions
+uv run incubator paper start              # every active deployment of a version in stage paper
+uv run incubator paper start -v 1 -v 4    # only the deployments of these versions
+uv run incubator paper deploy 4 -s SOLUSDT   # trade version #4 on one more symbol
+uv run incubator paper undeploy 7         # stop deployment #7 (refused while it holds a position, unless --force)
+uv run incubator paper reset 7            # forget deployment #7's paper state; it starts fresh
 uv run incubator paper start --simulate   # dry run: live public prices, fills simulated locally, no keys
 uv run incubator paper status             # runner heartbeat, ledgers, positions
 uv run incubator paper stop               # graceful stop; positions keep their exchange-side stop-loss
@@ -274,12 +344,16 @@ dashboard's **Paper trading** page shows it live and has the kill button.
 
 How it works:
 
-- **One paper strategy per symbol.** Bybit keeps one position and one
-  stop-loss per symbol, so two strategies on the same symbol could not be
-  told apart. `paper start` refuses that. Run a second strategy on another
-  symbol.
-- Each strategy has **virtual capital** (`paper.capital_per_strategy`, 1000
-  USDT by default) and its own ledger. The run appears in the registry with
+- **Deployments.** A deployment is one version trading one symbol. Promoting
+  a version to paper deploys it on its own symbol and on every other symbol
+  that passed its consistency checks, unless that symbol is taken. A symbol has
+  at most one active deployment, because Bybit keeps one position and one
+  stop-loss per symbol; `paper deploy` refuses a taken symbol. Deploy and
+  undeploy while the runner is stopped.
+- Each deployment has **virtual capital** (`paper.capital_per_strategy`, 1000
+  USDT by default) and its own ledger. If one deployment of a version hits the
+  drawdown limit, every deployment of that version is closed and the version
+  is retired. The run appears in the registry with
   kind `paper`, so its equity, trades and metrics show up on the dashboard like
   a backtest.
 - **Bars**: closed candles from Bybit's public kline WebSocket, with a REST
@@ -374,7 +448,7 @@ docker compose down                   # stop everything (data stays in the volum
 | Alert "position had no stop-loss on the exchange; restored it" | someone removed the stop on bybit.com, or setting it failed | nothing; check why if it repeats |
 | Alert "paused: daily loss ..." | daily loss limit hit | nothing; it resumes the next UTC day |
 | Alert "retired: drawdown ..." | max drawdown hit | position closed, version retired; review it on the dashboard |
-| Alert "kill switch (...)" | someone pressed kill, or the account drawdown / API error limit fired | check the account is flat; `paper reset <id>` for each strategy to trade again |
+| Alert "kill switch (...)" | someone pressed kill, or the account drawdown / API error limit fired | check the account is flat; `paper reset <deployment>` for each deployment to trade again |
 | Alert "strategy raised ...; stopped" | a bug in the strategy code | fix the code; changed code is a new version, which goes through the gates again |
 | "a kill is pending" | kill requested while no runner was alive | `paper start` carries it out, or run `incubator kill` |
 | Startup refused: read-only key / withdraw permission / environment | key problem | create a demo key as in [Keys](#keys) |
@@ -472,12 +546,14 @@ incubator/
   core/        models, timeframes, config, logging
   data/        Bybit public client, downloader, Parquet store, gap checks
   sdk/         Strategy base class, Context, indicators, discovery
-  strategies/  one file per strategy
+  strategies/  one file per strategy (_common.py: shared helpers, not a strategy)
   backtest/    engine, SimBroker, cost config, look-ahead checker
-  evaluation/  metrics, market splits, sweeps, walk-forward, gates, service
+  evaluation/  metrics, market splits, sweeps, walk-forward, gates, service,
+               consistency (quarters, market types), dsr (deflated Sharpe),
+               robustness (neighbours, Monte Carlo, report)
   registry/    SQLite schema and repository (versions, runs, sweeps, gates)
   dashboard/   FastAPI app (api.py, paper_routes.py) for the web UI
-  paper/       runner, Bybit demo adapter, simulated exchange, ledger, order store
+  paper/       runner, Bybit demo adapter, simulated exchange, ledger, store (deployments, orders, fills)
   risk/        risk manager and kill switch flags
   cli.py
 tests/

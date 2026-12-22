@@ -235,7 +235,7 @@ export default function PaperPage() {
     <>
       <div className="page-head">
         <h1>Paper trading</h1>
-        <span className="muted">Each paper strategy trades its own symbol with its own virtual capital. {live ? "Live (WebSocket)." : "Polling."}</span>
+        <span className="muted">Each deployment trades one symbol with its own virtual capital; one version can be deployed on several symbols. {live ? "Live (WebSocket)." : "Polling."}</span>
       </div>
       {error && <div className="error">Could not load: {error}</div>}
       {!data ? (

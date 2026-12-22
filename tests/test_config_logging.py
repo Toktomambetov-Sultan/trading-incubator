@@ -15,7 +15,7 @@ ROOT = Path(__file__).resolve().parents[1]
 def test_default_yaml_loads() -> None:
     cfg = load_config(ROOT / "config" / "default.yaml")
     assert cfg.allow_live is False
-    assert cfg.data.symbols == ["BTCUSDT", "ETHUSDT"]
+    assert cfg.data.symbols == ["BTCUSDT", "ETHUSDT", "SOLUSDT"]
     assert cfg.data.timeframes == [Timeframe.H1, Timeframe.M15]
 
 
