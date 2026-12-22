@@ -605,6 +605,25 @@ def report(
         reg.close()
 
 
+@app.command("dashboard")
+def dashboard(
+    port: Annotated[int, typer.Option(help="Port on 127.0.0.1")] = 8000,
+    config: ConfigOpt = None,
+) -> None:
+    """Serve the dashboard API (and the built web UI, if present) on 127.0.0.1."""
+    import uvicorn
+
+    from incubator.dashboard.api import WEB_OUT, create_app
+
+    cfg = _setup(config)
+    if not WEB_OUT.is_dir():
+        typer.echo(
+            "web UI not built (cd web && npm install && npm run build); serving the API only"
+        )
+    typer.echo(f"dashboard on http://127.0.0.1:{port}  (API docs at /api/docs)")
+    uvicorn.run(create_app(cfg), host="127.0.0.1", port=port, log_level="warning")
+
+
 def main() -> None:
     app()
 

@@ -15,8 +15,8 @@ Live trading is disabled in v1. The app refuses to load with
 | 1. Foundation and data | done |
 | 2. Strategy SDK and backtester | done |
 | 3. Evaluation and registry | done |
-| 4. Dashboard | next |
-| 5. Paper trading on Bybit demo | |
+| 4. Dashboard | done |
+| 5. Paper trading on Bybit demo | next |
 | 6. Hardening | |
 
 ## Setup
@@ -192,6 +192,43 @@ dashboard and paper runner can use it at the same time). Its tables:
 strategies, versions, runs, trades, equity_points, sweeps, sweep_points,
 walkforwards, gate_checks, stage_history, alerts.
 
+## Dashboard
+
+FastAPI serves the data, and a Next.js app (in `web/`) shows it. Both listen
+on 127.0.0.1 only, and neither ever reads API keys.
+
+```sh
+# once, and after changing anything in web/ (needs Node.js 20+)
+cd web && npm install && npm run build && cd ..
+
+uv run incubator dashboard            # http://127.0.0.1:8000 (API docs: /api/docs)
+```
+
+`npm run build` writes a static site to `web/out`, which `incubator dashboard`
+serves along with the API, so one process runs the whole dashboard. To work on
+the UI with hot reload, run `uv run incubator dashboard` and `cd web && npm run dev`
+side by side and open http://127.0.0.1:3000.
+
+Pages:
+
+- **Leaderboard**: every candidate by stage, with return, CAGR, drawdown,
+  Sharpe, profit factor and trades.
+- **Candidate**: parameters, stage history, every gate check with its value
+  and threshold, all its runs, and its reference run.
+- **Run**: metrics, candlestick chart with trade entries and exits,
+  equity and drawdown (zoom is linked), and the trade list. Every stored run
+  opens here.
+- **Sweeps**: heatmap of any two parameters against any metric (the best value
+  over the other parameters per cell), and the best parameter sets.
+- **Walk-forward**: in- and out-of-sample Sharpe per fold, the parameters
+  chosen per fold, and the stitched out-of-sample equity.
+- **Paper trading**: live view and kill switch (Milestone 5).
+- **Data**: coverage and gaps of the stored candles. **Alerts**: runner events.
+
+Charts use TradingView lightweight-charts. Colours follow a colour-blind-safe
+palette: blue up and red down candles, never green against red. The pages
+follow the system's light or dark mode.
+
 ## Writing a strategy
 
 Create `incubator/strategies/<name>.py` with one class. The engine finds it
@@ -276,8 +313,10 @@ incubator/
   backtest/    engine, SimBroker, cost config, look-ahead checker
   evaluation/  metrics, market splits, sweeps, walk-forward, gates, service
   registry/    SQLite schema and repository (versions, runs, sweeps, gates)
-  paper/ risk/ dashboard/   (later milestones)
+  dashboard/   FastAPI app (api.py) for the web UI
+  paper/ risk/ (Milestone 5)
   cli.py
 tests/
+web/           Next.js dashboard UI (static export served by `incubator dashboard`)
 config/default.yaml
 ```
