@@ -17,6 +17,7 @@ from incubator.core.timeframes import Timeframe
 from incubator.data.store import MarketStore
 from incubator.evaluation import gates
 from incubator.evaluation.market import Market, holdout_index, split_holdout, with_warmup
+from incubator.evaluation.robustness import RobustnessReport, symbols_check
 from incubator.evaluation.service import Evaluator
 from incubator.evaluation.sweep import (
     Dim,
@@ -313,6 +314,7 @@ def test_promote_through_the_pipeline(evaluator: Evaluator) -> None:
     g = evaluator.cfg.gates
     g.g1_min_trades, g.g1_min_years, g.g1_min_profit_factor, g.g1_max_drawdown = 1, 0, 0, 1
     g.g2_min_wf_ratio = -100
+    loosen_robustness(evaluator)
     params = {"fast": 10, "slow": 50, "allow_short": False}
     v = evaluator.register(MaCross, params, "BTCUSDT", Timeframe.H1)
 
@@ -324,6 +326,9 @@ def test_promote_through_the_pipeline(evaluator: Evaluator) -> None:
     assert out.promoted and out.version.stage == "paper", out.gate.failed()
     purposes = {r.purpose for r in evaluator.registry.list_runs(version_id=v.id)}
     assert {"g1", "holdout", "fees2x", "symbol:BTCUSDT", "symbol:ETHUSDT"} <= purposes
+    assert {"full:BTCUSDT", "full:ETHUSDT"} <= purposes
+    names = {c.name for c in out.gate.checks}
+    assert {"consistent symbols", "deflated Sharpe", "Monte Carlo drawdown p95"} <= names
     assert evaluator.registry.list_walkforwards(strategy="ma_cross")
 
     out = evaluator.promote(v.id)  # paper -> live is disabled in v1
@@ -353,3 +358,54 @@ def test_changed_code_is_refused(evaluator: Evaluator) -> None:
     )
     with pytest.raises(RuntimeError, match="code changed"):
         evaluator.promote(v.id)
+
+
+# ---------- robustness (consistency, deflated Sharpe, neighbours, Monte Carlo) ----------
+
+
+def loosen_robustness(evaluator: Evaluator) -> None:
+    """The fixture has ~5.5 months of data: two quarters. Thresholds that let it pass."""
+    g = evaluator.cfg.gates
+    g.g2_min_profitable_quarters, g.g2_max_quarter_profit_share, g.g2_worst_quarter = 0, 100, -1
+    g.g2_min_regime_return, g.g2_min_deflated_sharpe = -1, 0
+    g.g2_min_neighbours_profitable, g.g2_min_neighbour_ratio, g.g2_max_mc_drawdown = 0, -100, 1
+    evaluator.cfg.evaluation.objective = "sharpe"
+
+
+def test_robustness_report_checks_and_storage(evaluator: Evaluator) -> None:
+    v = evaluator.register(MaCross, {"fast": 10, "slow": 50}, "BTCUSDT", Timeframe.H1)
+    rep = evaluator.robustness(v)
+    names = {c.name for c in rep.checks}
+    assert {
+        "consistent symbols",
+        "deflated Sharpe",
+        "neighbours profitable",
+        "neighbour objective ratio",
+        "Monte Carlo drawdown p95",
+    } <= names
+    assert set(rep.scorecards) == {"BTCUSDT", "ETHUSDT"}
+    assert rep.trials == 1 and rep.neighbours
+    assert 0 <= rep.mc_drawdown_median <= rep.mc_drawdown_p95
+    stored = evaluator.registry.latest_robustness(v.id)
+    assert stored is not None and RobustnessReport.model_validate(stored) == rep
+
+
+def test_robustness_counts_sweep_trials(evaluator: Evaluator) -> None:
+    sets = [{"fast": 10, "slow": 50}, {"fast": 15, "slow": 60}, {"fast": 20, "slow": 40}]
+    evaluator.sweep(MaCross, "BTCUSDT", Timeframe.H1, sets, method="grid")
+    v = evaluator.register(MaCross, sets[0], "BTCUSDT", Timeframe.H1)
+    assert evaluator.robustness(v).trials == 3
+
+
+def test_g2_includes_robustness_checks(evaluator: Evaluator) -> None:
+    v = evaluator.register(MaCross, {"fast": 10, "slow": 50}, "BTCUSDT", Timeframe.H1)
+    res = evaluator.evaluate_g2(v)
+    names = {c.name for c in res.checks}
+    assert {"walk-forward OOS/IS Sharpe", "consistent symbols", "deflated Sharpe"} <= names
+    assert any(n.startswith("BTCUSDT profitable quarters") for n in names)
+
+
+def test_consistent_symbols_requires_own_symbol() -> None:
+    assert not symbols_check("BTCUSDT", ["ETHUSDT", "SOLUSDT"], 2).passed
+    assert not symbols_check("BTCUSDT", ["BTCUSDT"], 2).passed
+    assert symbols_check("BTCUSDT", ["BTCUSDT", "SOLUSDT"], 2).passed

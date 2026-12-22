@@ -1,13 +1,15 @@
 """Promotion gates: pure checks on already computed metrics.
 
 G1  backtest   -> validation   (tuning-period backtest)
-G2  validation -> paper        (walk-forward, holdout, fees doubled, symbols)
+G2  validation -> paper        (walk-forward, holdout, fees doubled, symbols, plus the
+                               robustness checks: consistency, deflated Sharpe,
+                               neighbours, Monte Carlo drawdown)
 G3  paper      -> live         owner decision; disabled in v1
 """
 
 from __future__ import annotations
 
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
 from typing import Any
 
 from incubator.core.config import GatesConfig
@@ -67,6 +69,7 @@ def g2(
     fees_doubled: Mapping[str, Any],
     by_symbol: Mapping[str, Mapping[str, Any]],
     cfg: GatesConfig,
+    extra_checks: Sequence[GateCheck] = (),
 ) -> GateResult:
     if is_sharpe is None or is_sharpe <= 0:
         wf = GateCheck(
@@ -106,6 +109,7 @@ def g2(
                 f"{s} {(_num(m, 'total_return') or 0) * 100:+.1f}%" for s, m in by_symbol.items()
             ),
         ),
+        *extra_checks,
     ]
     return GateResult(
         version_id=version_id, gate="G2", passed=all(c.passed for c in checks), checks=checks

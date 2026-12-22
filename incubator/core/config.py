@@ -108,6 +108,12 @@ class GatesConfig(BaseModel):
     g2_regime_window_days: int = 30
     g2_regime_threshold: float = 0.10
     g2_regime_min_days: int = 30
+    # luck and fragility (version's own symbol)
+    g2_min_deflated_sharpe: float = 0.90
+    g2_min_neighbours_profitable: float = 0.70
+    g2_min_neighbour_ratio: float = 0.5
+    g2_max_mc_drawdown: float = 0.35
+    g2_mc_samples: int = 1000
 
     @field_validator("g2_symbols")
     @classmethod

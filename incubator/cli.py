@@ -525,6 +525,54 @@ def promote(
         reg.close()
 
 
+@app.command("robustness")
+def robustness_cmd(
+    target: Annotated[str, typer.Argument(help="Strategy name, or a version id like 12")],
+    param: Annotated[list[str] | None, typer.Option("--param", "-p")] = None,
+    symbol: Annotated[str | None, typer.Option("--symbol", "-s")] = None,
+    tf: Annotated[str | None, typer.Option("--tf", "-t")] = None,
+    config: ConfigOpt = None,
+) -> None:
+    """Consistency and robustness report (the extra G2 checks). Never changes the stage."""
+    cfg = _setup(config)
+    ev, reg = _services(cfg)
+    try:
+        v = _resolve_version(ev, reg, target, param, symbol, tf)
+        typer.echo(f"{v.label} on {v.symbol} {v.timeframe}: stage {v.stage}")
+        try:
+            rep = ev.robustness(v, on_progress=lambda m: typer.echo(f"  .. {m}"))
+        except (ValueError, KeyError, RuntimeError, MissingDataError) as e:
+            raise _fail(str(e.args[0] if e.args else e)) from e
+        for sym, card in rep.scorecards.items():
+            typer.echo(f"\n{sym}: consistency {'ok' if card.passed else 'FAILED'}")
+            row = "  ".join(
+                f"{_fmt_ts(q['start_ts'])[:7]}{'*' if q['holdout'] else ''} {q['ret'] * 100:+.1f}%"
+                for q in card.quarters
+            )
+            typer.echo(f"  quarters (* = holdout): {row or 'none'}")
+            for m in card.market_types:
+                state = "not judged" if not m.judged else ("ok" if m.passed else "FAIL")
+                typer.echo(
+                    f"  market type {m.label:<8} {m.days:>4} days  {m.ret * 100:+.1f}%  {state}"
+                )
+            for c in card.checks:
+                typer.echo(f"  [{'ok  ' if c.passed else 'FAIL'}] {c.name}: {c.value}")
+        typer.echo(
+            f"\ndeflated Sharpe {_fmt_num(rep.deflated_sharpe, 3)} over {rep.trials} trial(s); "
+            f"Monte Carlo drawdown median {rep.mc_drawdown_median:.1%}, "
+            f"95th percentile {rep.mc_drawdown_p95:.1%}"
+        )
+        for n in rep.neighbours:
+            typer.echo(f"  neighbour {n.changed:<22} return {_fmt_pct(n.total_return)}")
+        _print_gate(
+            GateResult(version_id=v.id, gate="robustness", passed=rep.passed, checks=rep.checks)
+        )
+        if not rep.passed:
+            raise typer.Exit(2)
+    finally:
+        reg.close()
+
+
 @app.command("retire")
 def retire(
     version_id: Annotated[int, typer.Argument(help="Version id (see `incubator report`)")],

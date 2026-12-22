@@ -24,6 +24,7 @@ from incubator.registry.db import (
     ControlRow,
     EquityRow,
     GateCheckRow,
+    RobustnessRow,
     RunRow,
     StageHistoryRow,
     StrategyRow,
@@ -533,6 +534,20 @@ class Registry:
             return [GateResult.model_validate(r, from_attributes=True) for r in rows]
 
     # ---------- alerts ----------
+
+    def save_robustness(self, version_id: int, report: dict[str, Any]) -> None:
+        with self.session() as s:
+            s.add(RobustnessRow(version_id=version_id, created_ts=now_ms(), report=report))
+
+    def latest_robustness(self, version_id: int) -> dict[str, Any] | None:
+        q = (
+            select(RobustnessRow.report)
+            .where(RobustnessRow.version_id == version_id)
+            .order_by(RobustnessRow.id.desc())
+            .limit(1)
+        )
+        with self.session() as s:
+            return s.scalars(q).first()
 
     def add_alert(
         self, level: str, source: str, message: str, version_id: int | None = None

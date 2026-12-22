@@ -9,16 +9,39 @@ from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
 from typing import Any
 
+import numpy as np
+
 from incubator.backtest.config import BacktestConfig
 from incubator.core.config import AppConfig
 from incubator.core.models import RunResult
 from incubator.core.timeframes import Timeframe
 from incubator.data.store import MarketStore
 from incubator.evaluation import gates
-from incubator.evaluation.market import Market, load_market, split_holdout, with_warmup
+from incubator.evaluation.consistency import Scorecard, scorecard
+from incubator.evaluation.dsr import deflated_sharpe
+from incubator.evaluation.market import (
+    Market,
+    MissingDataError,
+    load_market,
+    split_holdout,
+    with_warmup,
+)
+from incubator.evaluation.metrics import YEAR_MS
+from incubator.evaluation.robustness import (
+    NeighbourResult,
+    RobustnessReport,
+    changed_label,
+    mc_drawdowns,
+    neighbours,
+    return_moments,
+    robustness_checks,
+    trade_returns,
+)
 from incubator.evaluation.sweep import (
     Dim,
     StrategyClass,
+    SweepRunner,
+    Task,
     grid,
     param_space,
     parse_range,
@@ -35,6 +58,7 @@ from incubator.registry.repo import (
     SweepPoint,
     VersionInfo,
     WalkForwardInfo,
+    now_ms,
 )
 from incubator.sdk.discovery import get_strategy
 
@@ -241,6 +265,99 @@ class Evaluator:
         res, _ = self.backtest(cls, v.params, tune, purpose="g1", version=v)
         return gates.g1(v.id, res.metrics, self.cfg.gates)
 
+    def robustness(self, v: VersionInfo, on_progress: Progress | None = None) -> RobustnessReport:
+        """Consistency scorecards on every G2 symbol (whole history, fixed params),
+        then deflated Sharpe, parameter neighbours and Monte Carlo drawdown on the
+        version's own symbol (tuning period). Stored in the registry."""
+        cls = self.strategy_class(v)
+        tf = Timeframe.parse(v.timeframe)
+        g = self.cfg.gates
+        say = on_progress or (lambda _m: None)
+        bt = BacktestConfig()
+        symbols = list(dict.fromkeys([v.symbol, *(g.g2_symbols or self.cfg.data.symbols)]))
+
+        cards: dict[str, Scorecard] = {}
+        for sym in symbols:
+            try:
+                full = self.market(sym, tf)
+            except MissingDataError as e:
+                say(f"{sym}: no data ({e}); counted as not consistent")
+                continue
+            say(f"{sym}: whole-history backtest for the consistency scorecard")
+            res, _ = self.backtest(cls, v.params, full, bt, purpose=f"full:{sym}", version=v)
+            _, hold = split_holdout(full, self.cfg.evaluation.holdout_fraction)
+            cards[sym] = scorecard(
+                sym,
+                np.asarray(res.equity_ts, dtype="int64"),
+                np.asarray(res.equity, dtype="float64"),
+                bt.initial_capital,
+                full.data,
+                hold.start_ts if len(hold) else full.end_ts + 1,
+                g,
+            )
+        passing = [s for s, c in cards.items() if c.passed]
+
+        tune, _ = self.tuning(v.symbol, tf)
+        say("tuning-period backtest for deflated Sharpe and Monte Carlo")
+        base = run_one(cls, v.params, tune, bt)
+        sr, n_obs, skew, kurt = return_moments(base.equity, bt.initial_capital)
+        per_year = YEAR_MS / tf.ms
+        trials = self.registry.sweep_sharpes(v.strategy, v.symbol, v.timeframe)
+        n_trials = max(1, len(trials))
+        var = float(np.var(trials, ddof=1)) / per_year if len(trials) > 1 else 0.0
+        dsr = deflated_sharpe(sr, n_obs, skew, kurt, n_trials, var)
+
+        objective = self.cfg.evaluation.objective
+        chosen = base.metrics.get(objective)
+        variants = neighbours(v.params, param_space(cls))
+        say(f"{len(variants)} neighbouring parameter sets")
+        with SweepRunner(cls, tune, bt, self.cfg.evaluation.workers) as runner:
+            results = runner.run([Task(params=p) for p in variants])
+        neigh = [
+            NeighbourResult(
+                params=p,
+                changed=changed_label(v.params, p),
+                total_return=r.point.metrics.get("total_return"),
+                objective=r.point.metrics.get(objective),
+            )
+            for p, r in zip(variants, results, strict=True)
+        ]
+        rets = trade_returns(base.trades, base.equity_ts, base.equity, bt.initial_capital)
+        mc_med, mc_p95 = mc_drawdowns(rets, g.g2_mc_samples, self.cfg.evaluation.seed)
+
+        checks = robustness_checks(
+            v.symbol,
+            passing,
+            dsr,
+            neigh,
+            None if chosen is None else float(chosen),
+            mc_p95,
+            g,
+        )
+        consistency_checks = cards[v.symbol].checks if v.symbol in cards else []
+        report = RobustnessReport(
+            version_id=v.id,
+            created_ts=now_ms(),
+            scorecards=cards,
+            deflated_sharpe=dsr,
+            trials=n_trials,
+            neighbours=neigh,
+            chosen_objective=None if chosen is None else float(chosen),
+            mc_drawdown_median=mc_med,
+            mc_drawdown_p95=mc_p95,
+            checks=[
+                *checks,
+                *(
+                    c.model_copy(update={"name": f"{v.symbol} {c.name}"})
+                    for c in consistency_checks
+                ),
+            ],
+            passed=all(c.passed for c in checks),
+            passing_symbols=passing,
+        )
+        self.registry.save_robustness(v.id, report.model_dump(mode="json"))
+        return report
+
     def evaluate_g2(self, v: VersionInfo, on_progress: Progress | None = None) -> GateResult:
         cls = self.strategy_class(v)
         tf = Timeframe.parse(v.timeframe)
@@ -289,6 +406,7 @@ class Evaluator:
             fees_doubled=fees2.metrics,
             by_symbol=by_symbol,
             cfg=self.cfg.gates,
+            extra_checks=self.robustness(v, say).checks,
         )
 
     def promote(self, version_id: int, on_progress: Progress | None = None) -> PromoteOutcome:

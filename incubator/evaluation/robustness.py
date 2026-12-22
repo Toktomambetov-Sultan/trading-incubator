@@ -9,8 +9,11 @@ from typing import Any
 import numpy as np
 from pydantic import BaseModel
 
+from incubator.core.config import GatesConfig
 from incubator.core.models import Trade
+from incubator.evaluation.consistency import Scorecard
 from incubator.evaluation.sweep import Dim
+from incubator.registry.repo import GateCheck
 
 NEIGHBOUR_FRACTION = 0.10  # move = 10% of the range when a parameter has no step
 
@@ -80,3 +83,101 @@ def mc_drawdowns(
     peaks = np.maximum.accumulate(paths, axis=1)
     dd = (1 - paths / peaks).max(axis=1)
     return float(np.median(dd)), float(np.percentile(dd, 95))
+
+
+class RobustnessReport(BaseModel):
+    version_id: int
+    created_ts: int
+    scorecards: dict[str, Scorecard]
+    deflated_sharpe: float | None
+    trials: int
+    neighbours: list[NeighbourResult]
+    chosen_objective: float | None
+    mc_drawdown_median: float
+    mc_drawdown_p95: float
+    checks: list[GateCheck]
+    passed: bool
+    passing_symbols: list[str]
+
+
+def symbols_check(own: str, passing: Sequence[str], min_symbols: int) -> GateCheck:
+    ok = len(passing) >= min_symbols and own in passing
+    return GateCheck(
+        name="consistent symbols",
+        passed=ok,
+        value=len(passing),
+        threshold=f">= {min_symbols}, including {own}",
+        detail=", ".join(passing) or "none",
+    )
+
+
+def robustness_checks(
+    own: str,
+    passing: Sequence[str],
+    dsr: float | None,
+    neighbours: Sequence[NeighbourResult],
+    chosen_objective: float | None,
+    mc_p95: float,
+    cfg: GatesConfig,
+) -> list[GateCheck]:
+    checks = [
+        symbols_check(own, passing, cfg.g2_min_symbols),
+        GateCheck(
+            name="deflated Sharpe",
+            passed=dsr is not None and dsr >= cfg.g2_min_deflated_sharpe,
+            value=dsr,
+            threshold=f">= {cfg.g2_min_deflated_sharpe:g}",
+        ),
+    ]
+    if neighbours:
+        prof = sum(1 for n in neighbours if (n.total_return or 0) > 0) / len(neighbours)
+        checks.append(
+            GateCheck(
+                name="neighbours profitable",
+                passed=prof >= cfg.g2_min_neighbours_profitable,
+                value=prof,
+                threshold=f">= {cfg.g2_min_neighbours_profitable:g}",
+                detail=f"{len(neighbours)} parameter sets one step away",
+            )
+        )
+        objs = [n.objective for n in neighbours if n.objective is not None]
+        if chosen_objective is None or chosen_objective <= 0 or not objs:
+            ratio, detail = None, "the chosen parameters' objective is not positive"
+        else:
+            ratio, detail = float(np.median(objs)) / chosen_objective, ""
+        checks.append(
+            GateCheck(
+                name="neighbour objective ratio",
+                passed=ratio is not None and ratio >= cfg.g2_min_neighbour_ratio,
+                value=ratio,
+                threshold=f">= {cfg.g2_min_neighbour_ratio:g}",
+                detail=detail,
+            )
+        )
+    else:
+        checks.append(
+            GateCheck(
+                name="neighbours profitable",
+                passed=True,
+                detail="the strategy has no sweepable numeric parameters",
+            )
+        )
+    checks.append(
+        GateCheck(
+            name="Monte Carlo drawdown p95",
+            passed=mc_p95 <= cfg.g2_max_mc_drawdown,
+            value=mc_p95,
+            threshold=f"<= {cfg.g2_max_mc_drawdown:g}",
+        )
+    )
+    return checks
+
+
+def return_moments(equity: Sequence[float], initial: float) -> tuple[float, int, float, float]:
+    """Per-bar Sharpe, number of returns, skew and (Pearson) kurtosis of an equity curve."""
+    eq = np.concatenate([[initial], np.asarray(equity, dtype="float64")])
+    r = np.diff(eq) / eq[:-1]
+    if len(r) < 3 or r.std() == 0:
+        return 0.0, len(r), 0.0, 3.0
+    z = (r - r.mean()) / r.std()
+    return float(r.mean() / r.std(ddof=1)), len(r), float((z**3).mean()), float((z**4).mean())

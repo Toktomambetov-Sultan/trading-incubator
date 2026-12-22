@@ -139,3 +139,20 @@ def test_sweep_promote_and_report(market: tuple[FakeMarket, Path], tmp_path: Pat
     assert "is now retired" in r.output
     assert runner.invoke(cli.app, ["promote", "1", *c]).exit_code == 1
     assert runner.invoke(cli.app, ["promote", "99", *c]).exit_code == 1
+
+
+def test_robustness_command_prints_and_does_not_promote(
+    market: tuple[FakeMarket, Path],
+) -> None:
+    _, cfg = market
+    runner = CliRunner()
+    c = ["-c", str(cfg)]
+    assert runner.invoke(cli.app, ["data", "fetch", "-s", "BTCUSDT", "-t", "1h", *c]).exit_code == 0
+    r = runner.invoke(cli.app, ["backtest", "ma_cross", "-p", "fast=5", "-p", "slow=20", *c])
+    assert r.exit_code == 0, r.output
+    r = runner.invoke(cli.app, ["robustness", "1", *c])
+    assert r.exit_code in (0, 2), r.output
+    assert "profitable quarters" in r.output and "deflated Sharpe" in r.output
+    assert "Monte Carlo" in r.output
+    r = runner.invoke(cli.app, ["report", "1", *c])
+    assert "backtest" in r.output  # stage unchanged

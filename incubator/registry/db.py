@@ -180,6 +180,19 @@ class StageHistoryRow(Base):
     ts: Mapped[int] = mapped_column(Integer)
 
 
+class RobustnessRow(Base):
+    """A robustness report (consistency scorecards, deflated Sharpe, neighbours,
+    Monte Carlo) for a version, as JSON."""
+
+    __tablename__ = "robustness_reports"
+    __table_args__ = (Index("ix_robustness_version", "version_id"),)
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    version_id: Mapped[int] = mapped_column(ForeignKey("versions.id"))
+    created_ts: Mapped[int] = mapped_column(Integer)
+    report: Mapped[dict[str, Any]]
+
+
 class AlertRow(Base):
     __tablename__ = "alerts"
 
