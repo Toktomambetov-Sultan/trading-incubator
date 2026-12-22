@@ -105,6 +105,43 @@ class GatesConfig(BaseModel):
         return [s.strip().upper() for s in v] if v else v
 
 
+class PaperConfig(BaseModel):
+    """Paper trading on the Bybit demo account."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    capital_per_strategy: float = Field(default=1000.0, gt=0)  # virtual USDT per strategy
+    leverage: float = Field(default=1.0, ge=1, le=10)  # set on each symbol at start
+    history_bars: int = Field(default=2000, ge=100)  # bars kept for indicators
+    fill_poll_seconds: float = Field(default=5.0, gt=0)
+    reconcile_seconds: float = Field(default=180.0, gt=0)
+    control_poll_seconds: float = Field(default=0.5, gt=0)  # kill / stop flag checks
+    max_api_errors: int = Field(default=5, ge=1)  # consecutive errors -> kill switch
+    bar_grace_seconds: float = Field(default=20.0, ge=0)  # wait for the WS bar before REST
+
+
+class RiskConfig(BaseModel):
+    """Per-strategy limits, enforced between strategy and exchange."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    max_position_pct: float = Field(default=1.0, gt=0)  # notional / allocated capital
+    max_leverage: float = Field(default=1.0, ge=1)  # notional / strategy equity
+    max_orders_per_minute: int = Field(default=10, ge=1)
+    daily_loss_limit: float = Field(default=0.05, gt=0, lt=1)  # pauses until next UTC day
+    max_drawdown: float = Field(default=0.20, gt=0, lt=1)  # retires the strategy
+    account_max_drawdown: float = Field(default=0.10, gt=0, lt=1)  # all strategies -> kill
+    require_stop_loss: bool = True
+
+
+class AlertsConfig(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    telegram: bool = True  # used only if TELEGRAM_BOT_TOKEN and TELEGRAM_CHAT_ID are set
+    fills: bool = True
+    daily_summary: bool = True
+
+
 class AppConfig(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
@@ -115,6 +152,9 @@ class AppConfig(BaseModel):
     registry: RegistryConfig = Field(default_factory=RegistryConfig)
     evaluation: EvaluationConfig = Field(default_factory=EvaluationConfig)
     gates: GatesConfig = Field(default_factory=GatesConfig)
+    paper: PaperConfig = Field(default_factory=PaperConfig)
+    risk: RiskConfig = Field(default_factory=RiskConfig)
+    alerts: AlertsConfig = Field(default_factory=AlertsConfig)
 
 
 class Secrets(BaseSettings):

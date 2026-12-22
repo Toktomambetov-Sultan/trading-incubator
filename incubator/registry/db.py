@@ -201,6 +201,76 @@ class ControlRow(Base):
     ts: Mapped[int] = mapped_column(Integer)
 
 
+# ---------- paper trading state ----------
+
+
+class PaperStrategyRow(Base):
+    """One strategy version running (or that ran) in the paper runner."""
+
+    __tablename__ = "paper_strategies"
+
+    version_id: Mapped[int] = mapped_column(ForeignKey("versions.id"), primary_key=True)
+    run_id: Mapped[str] = mapped_column(String(40))
+    symbol: Mapped[str] = mapped_column(String(30))
+    timeframe: Mapped[str] = mapped_column(String(10))
+    status: Mapped[str] = mapped_column(String(20))  # running | paused | stopped | error
+    status_reason: Mapped[str] = mapped_column(Text, default="")
+    capital: Mapped[float] = mapped_column(Float)
+    ledger: Mapped[dict[str, Any]]  # serialized Ledger
+    last_bar_ts: Mapped[int] = mapped_column(Integer, default=0)
+    last_signals: Mapped[list[Any]]
+    fill_cursor_ts: Mapped[int] = mapped_column(Integer, default=0)
+    day: Mapped[str] = mapped_column(String(10), default="")
+    day_start_equity: Mapped[float] = mapped_column(Float, default=0)
+    peak_equity: Mapped[float] = mapped_column(Float, default=0)
+    updated_ts: Mapped[int] = mapped_column(Integer)
+
+
+class PaperOrderRow(Base):
+    """Every order the runner sends. Written before sending (status "submitting"),
+    so a crash between sending and recording never loses track of an order."""
+
+    __tablename__ = "paper_orders"
+    __table_args__ = (Index("ix_paper_orders_version", "version_id"),)
+
+    link_id: Mapped[str] = mapped_column(String(40), primary_key=True)
+    version_id: Mapped[int] = mapped_column(Integer)
+    exchange_id: Mapped[str] = mapped_column(String(64), default="")
+    symbol: Mapped[str] = mapped_column(String(30))
+    side: Mapped[str] = mapped_column(String(5))
+    type: Mapped[str] = mapped_column(String(10))
+    qty: Mapped[float] = mapped_column(Float)
+    price: Mapped[float | None] = mapped_column(Float, nullable=True)
+    stop_loss: Mapped[float | None] = mapped_column(Float, nullable=True)
+    take_profit: Mapped[float | None] = mapped_column(Float, nullable=True)
+    reduce_only: Mapped[bool] = mapped_column(Boolean, default=False)
+    tag: Mapped[str] = mapped_column(String(50), default="")
+    # submitting | open | filled | cancelled | rejected | failed (never reached the exchange)
+    status: Mapped[str] = mapped_column(String(20))
+    filled_qty: Mapped[float] = mapped_column(Float, default=0)
+    avg_price: Mapped[float | None] = mapped_column(Float, nullable=True)
+    reason: Mapped[str] = mapped_column(Text, default="")
+    created_ts: Mapped[int] = mapped_column(Integer)
+    updated_ts: Mapped[int] = mapped_column(Integer)
+
+
+class PaperFillRow(Base):
+    __tablename__ = "paper_fills"
+    __table_args__ = (Index("ix_paper_fills_version", "version_id"),)
+
+    exec_id: Mapped[str] = mapped_column(String(64), primary_key=True)
+    version_id: Mapped[int] = mapped_column(Integer)
+    link_id: Mapped[str] = mapped_column(String(40))
+    symbol: Mapped[str] = mapped_column(String(30))
+    side: Mapped[str] = mapped_column(String(5))
+    qty: Mapped[float] = mapped_column(Float)
+    price: Mapped[float] = mapped_column(Float)
+    fee: Mapped[float] = mapped_column(Float)
+    exec_type: Mapped[str] = mapped_column(String(20))
+    reason: Mapped[str] = mapped_column(String(20))
+    ts: Mapped[int] = mapped_column(Integer)
+
+
 def make_engine(path: Path | str) -> Engine:
     """Engine for the registry file (":memory:" for tests), tables created."""
     if str(path) == ":memory:":

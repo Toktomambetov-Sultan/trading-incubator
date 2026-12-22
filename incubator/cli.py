@@ -6,7 +6,7 @@ import datetime as dt
 import logging
 from collections.abc import Callable
 from pathlib import Path
-from typing import Annotated
+from typing import Annotated, Any
 
 import typer
 
@@ -622,6 +622,211 @@ def dashboard(
         )
     typer.echo(f"dashboard on http://127.0.0.1:{port}  (API docs at /api/docs)")
     uvicorn.run(create_app(cfg), host="127.0.0.1", port=port, log_level="warning")
+
+
+# ---------- paper trading and kill switch ----------
+
+paper_app = typer.Typer(no_args_is_help=True, help="Paper trading on the Bybit demo account.")
+app.add_typer(paper_app, name="paper")
+
+
+def _make_exchange(simulate: bool) -> Any:
+    from incubator.core.config import Secrets
+
+    secrets = Secrets()  # refuses INCUBATOR_ENV=live
+    if simulate:
+        from incubator.paper.live_sim import LiveDataSimExchange
+
+        return LiveDataSimExchange()
+    from incubator.paper.bybit_adapter import BybitDemoAdapter
+
+    if not (secrets.bybit_demo_key and secrets.bybit_demo_secret):
+        raise _fail("BYBIT_DEMO_KEY and BYBIT_DEMO_SECRET are not set in .env")
+    return BybitDemoAdapter(
+        secrets.bybit_demo_key.get_secret_value(), secrets.bybit_demo_secret.get_secret_value()
+    )
+
+
+# Tests replace this to run the paper commands against a SimExchange.
+exchange_factory: Callable[[bool], Any] = _make_exchange
+
+
+@paper_app.command("start")
+def paper_start(
+    version: Annotated[
+        list[int] | None, typer.Option("--version", "-v", help="Only these version ids")
+    ] = None,
+    simulate: Annotated[
+        bool,
+        typer.Option(help="Dry run: real public market data, fills simulated here, no keys"),
+    ] = False,
+    config: ConfigOpt = None,
+) -> None:
+    """Run every strategy in stage paper until stopped (Ctrl+C, `paper stop` or `kill`)."""
+    import asyncio
+
+    from incubator.core.alerts import Alerter
+    from incubator.core.config import Secrets
+    from incubator.paper.runner import PaperRunner, StartupError
+    from incubator.risk import kill as killsw
+
+    cfg = load_config(config)
+    setup_logging("runner", cfg.logging.dir, cfg.logging.level)
+    reg = Registry(cfg.registry.path)
+    try:
+        if killsw.runner_alive(reg):
+            raise _fail("a paper runner is already running")
+        reg.clear_flag(killsw.STOP)
+        if killsw.kill_requested(reg):
+            raise _fail(
+                "the kill flag is set; run `incubator kill` to finish it, or `paper reset-kill`"
+            )
+        ex = exchange_factory(simulate)
+        runner = PaperRunner(cfg, reg, ex, Alerter(reg, cfg.alerts, Secrets()), version_ids=version)
+        typer.echo(
+            f"paper runner starting on {ex.name}; stop with Ctrl+C or `incubator paper stop`"
+        )
+        try:
+            reason = asyncio.run(runner.run())
+        except StartupError as e:
+            raise _fail(str(e)) from e
+        except KeyboardInterrupt:
+            reason = "interrupted"
+        typer.echo(f"paper runner stopped: {reason}")
+    finally:
+        reg.close()
+
+
+@paper_app.command("stop")
+def paper_stop(config: ConfigOpt = None) -> None:
+    """Stop the runner gracefully. Positions stay open with their exchange-side stops."""
+    import time as _time
+
+    from incubator.risk import kill as killsw
+
+    cfg = _setup(config)
+    reg = Registry(cfg.registry.path)
+    try:
+        if not killsw.runner_alive(reg):
+            typer.echo("no paper runner is running")
+            return
+        reg.set_flag(killsw.STOP, "1")
+        for _ in range(60):
+            if not killsw.runner_alive(reg, max_age_s=3):
+                typer.echo("paper runner stopped")
+                return
+            _time.sleep(0.5)
+        raise _fail("the runner did not stop within 30 s")
+    finally:
+        reg.close()
+
+
+@paper_app.command("status")
+def paper_status(config: ConfigOpt = None) -> None:
+    """Paper strategies, their ledgers and the runner heartbeat."""
+    from incubator.paper.ledger import Ledger
+    from incubator.paper.store import PaperStore
+    from incubator.risk import kill as killsw
+
+    cfg = _setup(config)
+    reg = Registry(cfg.registry.path)
+    try:
+        hb = killsw.runner_alive(reg)
+        typer.echo(f"runner: {'running on ' + str(hb.get('exchange')) if hb else 'not running'}")
+        for st in PaperStore(reg).list_strategies():
+            led = Ledger.from_state(st.ledger)
+            v = reg.get_version(st.version_id)
+            name = f"#{st.version_id} {v.strategy if v else '?'}"
+            typer.echo(
+                f"  {name:<22} {st.symbol:<9} {st.timeframe:<4} {st.status:<8} "
+                f"position {led.qty:g}  wallet {led.wallet:.2f}  run {st.run_id}"
+                + (f"  ({st.status_reason})" if st.status_reason else "")
+            )
+    finally:
+        reg.close()
+
+
+@paper_app.command("reset")
+def paper_reset(
+    version_id: Annotated[int, typer.Argument(help="Version id")],
+    force: Annotated[bool, typer.Option(help="Even if its ledger holds a position")] = False,
+    config: ConfigOpt = None,
+) -> None:
+    """Forget a strategy's paper state so its next start begins fresh (history is kept)."""
+    from incubator.paper.ledger import Ledger
+    from incubator.paper.store import PaperStore
+    from incubator.risk import kill as killsw
+
+    cfg = _setup(config)
+    reg = Registry(cfg.registry.path)
+    try:
+        if killsw.runner_alive(reg):
+            raise _fail("stop the paper runner first")
+        store = PaperStore(reg)
+        st = store.load_strategy(version_id)
+        if st is None:
+            typer.echo(f"#{version_id} has no paper state")
+            return
+        if Ledger.from_state(st.ledger).qty != 0 and not force:
+            raise _fail("its ledger holds a position; close it (incubator kill) or pass --force")
+        reg.append_paper(st.run_id, status="stopped")
+        store.delete_strategy(version_id)
+        typer.echo(f"#{version_id} paper state reset (run {st.run_id} kept as history)")
+    finally:
+        reg.close()
+
+
+@paper_app.command("reset-kill")
+def paper_reset_kill(config: ConfigOpt = None) -> None:
+    """Clear a pending kill flag (only when you have checked the account yourself)."""
+    from incubator.risk import kill as killsw
+
+    cfg = _setup(config)
+    reg = Registry(cfg.registry.path)
+    reg.clear_flag(killsw.KILL)
+    reg.close()
+    typer.echo("kill flag cleared")
+
+
+@app.command("kill")
+def kill_cmd(
+    reason: Annotated[str, typer.Option(help="Recorded with the kill event")] = "manual kill",
+    timeout: Annotated[float, typer.Option(help="Seconds to wait for the runner")] = 20.0,
+    config: ConfigOpt = None,
+) -> None:
+    """Kill switch: cancel all incubator orders, close all incubator positions, stop the runner."""
+    import asyncio
+    import json as _json
+    import time as _time
+
+    from incubator.paper.runner import offline_kill
+    from incubator.risk import kill as killsw
+
+    cfg = _setup(config)
+    reg = Registry(cfg.registry.path)
+    try:
+        t0 = _time.perf_counter()
+        if killsw.runner_alive(reg):
+            requested = killsw.request_kill(reg, reason, "cli")
+            typer.echo("kill requested; waiting for the runner to flatten everything")
+            while _time.perf_counter() - t0 < timeout:
+                done = reg.get_flag(killsw.KILL_DONE)
+                if done and done[1] >= requested:
+                    res = _json.loads(done[0])
+                    break
+                _time.sleep(0.2)
+            else:
+                raise _fail(f"the runner did not confirm within {timeout:g} s; check the account")
+        else:
+            typer.echo("no runner is running; flattening directly")
+            killsw.request_kill(reg, reason, "cli")
+            res = asyncio.run(offline_kill(reg, exchange_factory(False), reason))
+        took = _time.perf_counter() - t0
+        typer.echo(f"{'done' if res['ok'] else 'PROBLEMS'}: {res['detail']} ({took:.1f} s)")
+        if not res["ok"]:
+            raise typer.Exit(1)
+    finally:
+        reg.close()
 
 
 def main() -> None:

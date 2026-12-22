@@ -63,3 +63,29 @@ gates:
   g2_fee_multiplier: 2.0      # must stay profitable with fees doubled
   g2_min_symbols: 2           # profitable on at least this many symbols, same params
   g2_symbols: null            # null = data.symbols
+
+paper:
+  # Virtual capital each paper strategy trades with (its own sub-ledger).
+  capital_per_strategy: 1000
+  # Leverage set on each traded symbol at start.
+  leverage: 1
+  history_bars: 2000         # bars of history kept for indicators
+  fill_poll_seconds: 5       # executions are polled (and pushed by the private WS)
+  reconcile_seconds: 180     # ledger vs exchange check
+  control_poll_seconds: 0.5  # how often the runner checks the kill / stop flags
+  max_api_errors: 5          # consecutive API errors -> kill switch
+  bar_grace_seconds: 20      # wait this long for the WebSocket bar, then use REST
+
+risk:
+  max_position_pct: 1.0      # max position notional as a share of allocated capital
+  max_leverage: 1.0          # max position notional / strategy equity
+  max_orders_per_minute: 10
+  daily_loss_limit: 0.05     # pause the strategy until the next UTC day
+  max_drawdown: 0.20         # retire the strategy (flatten, stage -> retired)
+  account_max_drawdown: 0.10 # across all paper strategies -> kill switch
+  require_stop_loss: true    # orders that leave a position without a stop are rejected
+
+alerts:
+  telegram: true             # only if TELEGRAM_BOT_TOKEN and TELEGRAM_CHAT_ID are set in .env
+  fills: true
+  daily_summary: true

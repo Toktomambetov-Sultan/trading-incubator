@@ -16,8 +16,8 @@ Live trading is disabled in v1. The app refuses to load with
 | 2. Strategy SDK and backtester | done |
 | 3. Evaluation and registry | done |
 | 4. Dashboard | done |
-| 5. Paper trading on Bybit demo | next |
-| 6. Hardening | |
+| 5. Paper trading on Bybit demo | done (48-hour demo soak pending a Read-Write demo key) |
+| 6. Hardening | next |
 
 ## Setup
 
@@ -222,12 +222,115 @@ Pages:
   over the other parameters per cell), and the best parameter sets.
 - **Walk-forward**: in- and out-of-sample Sharpe per fold, the parameters
   chosen per fold, and the stitched out-of-sample equity.
-- **Paper trading**: live view and kill switch (Milestone 5).
+- **Paper trading**: runner heartbeat, each strategy's equity, position,
+  stop-loss, orders, fills and last signals (pushed over a WebSocket every
+  2 s), and the kill switch.
 - **Data**: coverage and gaps of the stored candles. **Alerts**: runner events.
 
 Charts use TradingView lightweight-charts. Colours follow a colour-blind-safe
 palette: blue up and red down candles, never green against red. The pages
 follow the system's light or dark mode.
+
+## Paper trading (Bybit demo)
+
+Strategies that passed both gates (stage `paper`) trade on the Bybit **demo**
+account with real orders. v1 cannot trade live. It never reads a live key, and
+the adapter checks at start-up that it talks to `api-demo.bybit.com`.
+
+### Keys
+
+Create the key on bybit.com **in Demo Trading mode** (switch to Demo Trading
+first, then API → Create new key):
+
+- *System-generated* key, **Read-Write**.
+- Permissions: Contract → **Orders** and **Positions** only. No withdrawal and
+  no transfer permissions.
+
+Put it in `.env` (copied from `.env.example`, which must keep only placeholders):
+
+```sh
+BYBIT_DEMO_KEY=...
+BYBIT_DEMO_SECRET=...
+TELEGRAM_BOT_TOKEN=...   # optional alerts
+TELEGRAM_CHAT_ID=...
+```
+
+At start-up the runner refuses to run if the key is read-only, can withdraw,
+or the account it reaches is not the demo account.
+
+### Running
+
+```sh
+uv run incubator paper start              # every version in stage paper
+uv run incubator paper start -v 1 -v 4    # only these versions
+uv run incubator paper start --simulate   # dry run: live public prices, fills simulated locally, no keys
+uv run incubator paper status             # runner heartbeat, ledgers, positions
+uv run incubator paper stop               # graceful stop; positions keep their exchange-side stop-loss
+uv run incubator kill                     # KILL SWITCH (see below)
+```
+
+Run the runner in its own terminal, or with Docker Compose (Milestone 6). The
+dashboard's **Paper trading** page shows it live and has the kill button.
+
+How it works:
+
+- **One paper strategy per symbol.** Bybit keeps one position and one
+  stop-loss per symbol, so two strategies on the same symbol could not be
+  told apart. `paper start` refuses that. Run a second strategy on another
+  symbol.
+- Each strategy has **virtual capital** (`paper.capital_per_strategy`, 1000
+  USDT by default) and its own ledger. The run appears in the registry with
+  kind `paper`, so its equity, trades and metrics show up on the dashboard like
+  a backtest.
+- **Bars**: closed candles from Bybit's public kline WebSocket, with a REST
+  fallback. The strategy code is the same as in the backtester.
+- **Orders** are recorded *before* they are sent, with a deterministic
+  `orderLinkId`. If a response is lost, the runner looks the order up instead
+  of sending it again, so nothing is ever placed twice.
+- **Fills** come from Bybit's execution list (de-duplicated by execution id).
+  Exchange-side stop-loss and take-profit closes are credited to the strategy
+  that owns the symbol.
+- **Reconciliation** at start-up and every 3 minutes compares each ledger with
+  the exchange position. A position without a stop-loss gets its stop back (or
+  is closed). On a mismatch the strategy stops. If the mismatch is still there
+  at the next check, the kill switch fires.
+- **Restart recovery**: stop or crash the runner at any time. On the next start
+  looks up every order whose outcome it did not see, catches up on missed
+  fills, checks positions and stops, and resumes.
+
+### Risk limits (`risk:` in config/default.yaml)
+
+| Limit | Default | When hit |
+|---|---|---|
+| Stop-loss on every position | required | the order is rejected |
+| Position size | 100% of the strategy's capital | the order is rejected |
+| Leverage | 1x | the order is rejected |
+| Orders per minute (per strategy) | 10 | the order is rejected |
+| Daily loss | 5% | the strategy pauses until the next UTC day |
+| Drawdown from peak | 20% | the position is closed and the version is retired |
+| Account drawdown (all strategies) | 10% | the kill switch fires |
+| Consecutive API errors | 5 | the kill switch fires |
+
+### Kill switch
+
+`uv run incubator kill` (or the dashboard button) cancels every incubator
+order, closes every incubator position with a market order and stops the
+runner. It prints how long that took. When the runner is running it does the
+work within a second. When no runner is running, the CLI does it directly; the
+dashboard button then answers that you must run `incubator kill` yourself.
+
+A killed strategy stays stopped. To trade it again, check the account, then
+`uv run incubator paper reset <version id>` (keeps the old run as history) and
+`paper start`. A kill flag left set (for example after a failed kill) blocks
+`paper start`. `incubator kill` finishes it; `paper reset-kill` clears it
+without doing anything.
+
+### Alerts
+
+Every event (start, stop, fills, risk breaches, mismatches, kills, a daily
+summary) goes to the **Alerts** page and the log. If `TELEGRAM_BOT_TOKEN` and
+`TELEGRAM_CHAT_ID` are set, it also goes to Telegram (`alerts:` in the config
+switches fill messages and the daily summary off).
 
 ## Writing a strategy
 
@@ -313,8 +416,9 @@ incubator/
   backtest/    engine, SimBroker, cost config, look-ahead checker
   evaluation/  metrics, market splits, sweeps, walk-forward, gates, service
   registry/    SQLite schema and repository (versions, runs, sweeps, gates)
-  dashboard/   FastAPI app (api.py) for the web UI
-  paper/ risk/ (Milestone 5)
+  dashboard/   FastAPI app (api.py, paper_routes.py) for the web UI
+  paper/       runner, Bybit demo adapter, simulated exchange, ledger, order store
+  risk/        risk manager and kill switch flags
   cli.py
 tests/
 web/           Next.js dashboard UI (static export served by `incubator dashboard`)
