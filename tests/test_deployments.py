@@ -74,11 +74,88 @@ def test_old_layout_empty_is_migrated_and_paper_versions_get_deployments(tmp_pat
         reg.close()
 
 
-def test_old_layout_with_rows_is_refused(tmp_path: Path) -> None:
-    path, _ = _old_db(tmp_path, rows=True)
+def _old_rows(path: Path, *sql: str) -> None:
+    con = sqlite3.connect(path)
+    for q in sql:
+        con.execute(q)
+    con.commit()
+    con.close()
+
+
+OLD_STATE = (
+    "INSERT INTO paper_strategies VALUES ({vid}, 'paper-old', 'ETHUSDT', '1h', 'stopped', '', "
+    "1000, '{{\"qty\": {qty}}}', 5, '[]', 7, '2026-01-01', 1000, 1000, 9)"
+)
+OLD_ORDER = (
+    "INSERT INTO paper_orders VALUES ('i{vid}-1-0', {vid}, 'x1', 'ETHUSDT', 'buy', 'market', "
+    "1, NULL, 90, NULL, 0, 'entry', '{status}', 1, 100, '', 1, 2)"
+)
+
+
+def test_old_layout_with_open_orders_is_refused_with_a_way_out(tmp_path: Path) -> None:
+    path, vid = _old_db(tmp_path, rows=False)
+    _old_rows(path, OLD_STATE.format(vid=vid, qty=0), OLD_ORDER.format(vid=vid, status="open"))
     with pytest.raises(RegistrySchemaError, match="old one-row-per-version") as e:
         Registry(path)
-    assert str(path) in str(e.value)
+    assert str(path) in str(e.value) and "incubator kill" in str(e.value)
+    assert "deployment_id" not in _columns(path, "paper_strategies")  # untouched
+
+
+def test_old_layout_with_a_position_is_refused(tmp_path: Path) -> None:
+    path, vid = _old_db(tmp_path, rows=False)
+    _old_rows(path, OLD_STATE.format(vid=vid, qty=0.5))
+    with pytest.raises(RegistrySchemaError, match="old one-row-per-version"):
+        Registry(path)
+
+
+def test_flat_old_layout_history_is_migrated(tmp_path: Path) -> None:
+    path, vid = _old_db(tmp_path, rows=True)  # a foreign fill (version_id 1 -> see below)
+    _old_rows(
+        path,
+        "UPDATE paper_fills SET version_id = -1",
+        OLD_STATE.format(vid=vid, qty=0),
+        OLD_ORDER.format(vid=vid, status="filled"),
+        f"INSERT INTO paper_fills VALUES ('e2', {vid}, 'i{vid}-1-0', 'ETHUSDT', 'buy', 1, 100, "
+        "0.1, 'Trade', 'order', 3)",
+    )
+    reg = Registry(path)
+    try:
+        store = PaperStore(reg)
+        (d,) = store.list_deployments()
+        assert (d.version_id, d.symbol, d.active) == (vid, "ETHUSDT", True)
+        st = store.load_strategy(d.id)
+        assert st is not None and st.run_id == "paper-old" and st.fill_cursor_ts == 7
+        assert [o.link_id for o in store.orders(d.id)] == [f"i{vid}-1-0"]
+        assert [f["exec_id"] for f in store.fills(d.id)] == ["e2"]
+        assert store.fills(-1)[0]["exec_id"] == "e1"
+    finally:
+        reg.close()
+    con = sqlite3.connect(path)
+    tables = {r[0] for r in con.execute("SELECT name FROM sqlite_master WHERE type='table'")}
+    con.close()
+    assert not {t for t in tables if t.endswith("_old")}
+
+
+def test_migration_is_all_or_nothing(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    from incubator.registry import db
+
+    path, vid = _old_db(tmp_path, rows=False)
+    _old_rows(path, OLD_STATE.format(vid=vid, qty=0))
+
+    def boom(*a: object) -> None:
+        raise RuntimeError("crash mid-migration")
+
+    monkeypatch.setattr(db, "_copy_paper_history", boom)
+    with pytest.raises(RuntimeError):
+        Registry(path)
+    assert "deployment_id" not in _columns(path, "paper_strategies")  # rolled back
+    monkeypatch.undo()
+    reg = Registry(path)
+    try:
+        (d,) = PaperStore(reg).list_deployments()
+        assert d.version_id == vid and PaperStore(reg).load_strategy(d.id) is not None
+    finally:
+        reg.close()
 
 
 def test_one_active_deployment_per_symbol(tmp_path: Path) -> None:

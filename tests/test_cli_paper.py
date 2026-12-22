@@ -180,3 +180,30 @@ def test_deploy_undeploy_cli(env: dict[str, Any], tmp_path: Path, monkeypatch: A
     assert out.exit_code == 1 and "stop the paper runner" in out.output
     out = paper("undeploy", str(did))
     assert out.exit_code == 1 and "stop the paper runner" in out.output
+
+
+def test_undeploy_refuses_open_orders(env: dict[str, Any], tmp_path: Path) -> None:
+    from incubator.paper.store import PaperOrder
+
+    cfg = _config(env, tmp_path)
+    _v, d = paper_version(env["reg"], "BTCUSDT", hold=50)
+    store = PaperStore(env["reg"])
+    store.save_order(
+        PaperOrder(
+            link_id=f"i{d.id}-1-0",
+            deployment_id=d.id,
+            symbol="BTCUSDT",
+            side="buy",
+            type="limit",
+            qty=0.1,
+            price=90,
+            status="open",
+        )
+    )
+    out = cli_runner.invoke(cli.app, ["paper", "undeploy", str(d.id), "--config", str(cfg)])
+    assert out.exit_code == 1 and "open order" in out.output
+    assert store.get_deployment(d.id).active  # type: ignore[union-attr]
+    out = cli_runner.invoke(
+        cli.app, ["paper", "undeploy", str(d.id), "--force", "--config", str(cfg)]
+    )
+    assert out.exit_code == 1 and "open order" in out.output  # --force covers positions only

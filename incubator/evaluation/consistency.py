@@ -72,15 +72,16 @@ def consistency_score(rets: Sequence[float], top_share: float | None) -> float |
     """Higher = steadier. Positive only when the median period is profitable and
     total profit is positive; scaled by the share of profitable periods and
     penalised when one period carries more than 30% of the profit. Otherwise
-    median - share of unprofitable periods, which is always below any positive
-    score. None with fewer than 2 periods (not enough to judge)."""
+    min(median, 0) - share of unprofitable periods, which is always below zero
+    (a positive median with a losing total still scores negative). None with
+    fewer than 2 periods (not enough to judge)."""
     if len(rets) < 2:
         return None
     m = statistics.median(rets)
     p = sum(1 for r in rets if r > 0) / len(rets)
     if m > 0 and top_share is not None:
         return m * p * min(1.0, TOP_SHARE_LIMIT / top_share)
-    return m - (1 - p)
+    return min(m, 0.0) - (1 - p)
 
 
 def period_stats(buckets: Sequence[Bucket]) -> dict[str, float | None]:

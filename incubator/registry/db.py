@@ -307,40 +307,149 @@ class RegistrySchemaError(RuntimeError):
 
 
 OLD_PAPER_TABLES = ("paper_strategies", "paper_orders", "paper_fills")
+STATE_COLS = (
+    "run_id, symbol, timeframe, status, status_reason, capital, ledger, last_bar_ts, "
+    "last_signals, fill_cursor_ts, day, day_start_equity, peak_equity, updated_ts"
+)
+ORDER_COLS = (
+    "link_id, exchange_id, symbol, side, type, qty, price, stop_loss, take_profit, "
+    "reduce_only, tag, status, filled_qty, avg_price, reason, created_ts, updated_ts"
+)
+FILL_COLS = "exec_id, link_id, symbol, side, qty, price, fee, exec_type, reason, ts"
 
 
-def _migrate_paper_layout(engine: Engine, path: Path | str) -> bool:
-    """Paper tables from before deployments (keyed by version): drop them if they are
-    empty, refuse to open otherwise. Returns True when they were dropped."""
+def _old_paper_tables(engine: Engine) -> list[str]:
+    """Paper tables still in the layout from before deployments (keyed by version)."""
     insp = inspect(engine)
-    if not insp.has_table("paper_strategies"):
-        return False
-    if "deployment_id" in {c["name"] for c in insp.get_columns("paper_strategies")}:
-        return False
-    with engine.begin() as con:
-        present = [t for t in OLD_PAPER_TABLES if insp.has_table(t)]
-        rows = sum(con.execute(text(f"SELECT COUNT(*) FROM {t}")).scalar_one() for t in present)
-        if rows:
-            raise RegistrySchemaError(
-                f"{path} has paper-trading state in the old one-row-per-version layout; "
-                "finish it with the previous release (incubator kill, then paper reset "
-                "for each version) before upgrading"
-            )
-        for t in present:
-            con.execute(text(f"DROP TABLE {t}"))
-    return True
+    return [
+        t
+        for t in OLD_PAPER_TABLES
+        if insp.has_table(t) and "deployment_id" not in {c["name"] for c in insp.get_columns(t)}
+    ]
 
 
-def _deploy_paper_versions(engine: Engine) -> None:
-    """After the migration: each version in stage paper keeps trading its own symbol."""
-    with engine.begin() as con:
+def _copy_paper_history(con: Any, old: list[str]) -> None:
+    """Create one deployment per (version, symbol) the old tables mention, then copy
+    the old rows under it. Versions in stage paper stay active, one per symbol."""
+    pairs: list[tuple[int, str]] = []
+    for t in old:
+        q = f"SELECT DISTINCT version_id, symbol FROM {t}_old WHERE version_id >= 0"
+        pairs += [(int(r[0]), str(r[1])) for r in con.execute(text(q))]
+    pairs += [
+        (int(r[0]), str(r[1]))
+        for r in con.execute(text("SELECT id, symbol FROM versions WHERE stage = 'paper'"))
+    ]
+    stages = dict(con.execute(text("SELECT id, stage FROM versions")).all())
+    seen: set[tuple[int, str]] = set()
+    taken: set[str] = set()
+    for vid, sym in sorted(set(pairs), key=lambda p: (p[0], p[1])):
+        if (vid, sym) in seen or vid not in stages:
+            continue
+        seen.add((vid, sym))
+        active = stages[vid] == "paper" and sym not in taken
+        if active:
+            taken.add(sym)
         con.execute(
             text(
                 "INSERT INTO paper_deployments (version_id, symbol, active, reason, created_ts) "
-                "SELECT id, symbol, 1, 'migrated', CAST(strftime('%s','now') AS INTEGER) * 1000 "
-                "FROM versions WHERE stage = 'paper' ORDER BY id"
+                "VALUES (:v, :s, :a, :r, CAST(strftime('%s','now') AS INTEGER) * 1000)"
+            ),
+            {"v": vid, "s": sym, "a": active, "r": "migrated" if active else "migrated (history)"},
+        )
+    join = "JOIN paper_deployments d ON d.version_id = o.version_id AND d.symbol = o.symbol"
+    if "paper_strategies" in old:
+        con.execute(
+            text(
+                f"INSERT INTO paper_strategies (deployment_id, version_id, {STATE_COLS}) "
+                f"SELECT d.id, o.version_id, {_cols('o', STATE_COLS)} "
+                f"FROM paper_strategies_old o {join}"
             )
         )
+    if "paper_orders" in old:
+        con.execute(
+            text(
+                f"INSERT INTO paper_orders (deployment_id, {ORDER_COLS}) "
+                f"SELECT d.id, {_cols('o', ORDER_COLS)} FROM paper_orders_old o {join}"
+            )
+        )
+    if "paper_fills" in old:
+        con.execute(
+            text(
+                f"INSERT INTO paper_fills (deployment_id, {FILL_COLS}) "
+                f"SELECT COALESCE(d.id, -1), {_cols('o', FILL_COLS)} "
+                f"FROM paper_fills_old o LEFT {join}"
+            )
+        )
+
+
+def _cols(alias: str, cols: str) -> str:
+    return ", ".join(f"{alias}.{c.strip()}" for c in cols.split(","))
+
+
+def _transactional_engine(url: str) -> Engine:
+    """An engine whose transactions really include DDL: pysqlite otherwise commits
+    before every CREATE/ALTER/DROP (SQLAlchemy's documented SQLite recipe)."""
+    eng = create_engine(url, connect_args={"timeout": 30})
+
+    @event.listens_for(eng, "connect")
+    def _no_autobegin(dbapi_conn: Any, _record: Any) -> None:
+        dbapi_conn.isolation_level = None
+
+    @event.listens_for(eng, "begin")
+    def _begin(conn: Any) -> None:
+        conn.exec_driver_sql("BEGIN IMMEDIATE")
+
+    return eng
+
+
+def _migrate_paper_layout(engine: Engine, url: str, path: Path | str) -> None:
+    """Move paper state from the layout before deployments (one row per version) to
+    deployments, in one transaction: a crash leaves the old layout untouched. State
+    that is still live (an open order, a ledger position) is refused: it has to be
+    settled by the release that wrote it."""
+    old = _old_paper_tables(engine)
+    if not old:
+        return
+    mig = _transactional_engine(url)
+    try:
+        _migrate(mig, old, path)
+    finally:
+        mig.dispose()
+
+
+def _migrate(mig: Engine, old: list[str], path: Path | str) -> None:
+    with mig.begin() as con:
+        live = 0
+        if "paper_orders" in old:
+            live += con.execute(
+                text("SELECT COUNT(*) FROM paper_orders WHERE status IN ('submitting', 'open')")
+            ).scalar_one()
+        if "paper_strategies" in old:
+            live += con.execute(
+                text(
+                    "SELECT COUNT(*) FROM paper_strategies "
+                    "WHERE COALESCE(json_extract(ledger, '$.qty'), 0) != 0"
+                )
+            ).scalar_one()
+        if live:
+            raise RegistrySchemaError(
+                f"{path} has live paper-trading state (open orders or positions) in the old "
+                "one-row-per-version layout; with the previous release run `incubator kill`, "
+                "then `incubator paper start` once and stop it so the ledgers book the "
+                "closing fills, then upgrade"
+            )
+        for t in old:
+            for (name,) in con.execute(
+                text("SELECT name FROM sqlite_master WHERE type='index' AND tbl_name=:t"),
+                {"t": t},
+            ).all():
+                if not str(name).startswith("sqlite_autoindex"):
+                    con.execute(text(f"DROP INDEX {name}"))
+            con.execute(text(f"ALTER TABLE {t} RENAME TO {t}_old"))
+        Base.metadata.create_all(con)
+        _copy_paper_history(con, old)
+        for t in old:
+            con.execute(text(f"DROP TABLE {t}_old"))
 
 
 def make_engine(path: Path | str) -> Engine:
@@ -367,8 +476,7 @@ def make_engine(path: Path | str) -> Engine:
         cur.execute("PRAGMA synchronous=NORMAL")
         cur.close()
 
-    migrated = _migrate_paper_layout(engine, path)
+    if not url.endswith(":memory:"):
+        _migrate_paper_layout(engine, url, path)
     Base.metadata.create_all(engine)
-    if migrated:
-        _deploy_paper_versions(engine)
     return engine

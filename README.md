@@ -205,7 +205,8 @@ into one out-of-sample equity curve.
 spread over time rather than earned in one season: with the median quarterly
 return m (monthly when the period is under 180 days), the share p of
 profitable quarters and the largest quarter's share of the total profit, it is
-`m · p · min(1, 0.30 / top share)` when m > 0, and `m − (1 − p)` otherwise.
+`m · p · min(1, 0.30 / top share)` when m > 0 and the total is a profit, and
+`min(m, 0) − (1 − p)` (always negative) otherwise.
 `sharpe`, `sortino`, `calmar`, `return` and `profit_factor` are still
 available.
 
@@ -252,10 +253,12 @@ the paper tables (paper_deployments, paper_strategies, paper_orders,
 paper_fills, control).
 
 **Upgrading an older registry.** Paper state from before deployments (one row
-per version) is migrated automatically when its tables are empty; each version
-in stage paper gets a deployment on its own symbol. If they hold state, the
-registry refuses to open: finish with the previous release first (`incubator
-kill`, then `paper reset` for each version). Back up with
+per version) is migrated automatically, in one transaction, the first time the
+registry is opened: each (version, symbol) gets a deployment, active for
+versions in stage paper, and the old state, orders and fills move under it. If
+that state is still live (an open order or a ledger position), the registry
+refuses to open: with the previous release run `incubator kill`, then
+`incubator paper start` once and stop it, then upgrade. Back up with
 `sqlite3 data/registry.db ".backup data/registry.backup.db"`, not a file
 copy: the newest writes can sit in `registry.db-wal`.
 

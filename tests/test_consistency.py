@@ -8,7 +8,7 @@ import numpy as np
 import pandas as pd
 import pytest
 
-from incubator.evaluation.consistency import period_buckets, period_stats
+from incubator.evaluation.consistency import consistency_score, period_buckets, period_stats
 from incubator.evaluation.sweep import score
 
 H = 3_600_000
@@ -193,3 +193,11 @@ def test_scorecard_marks_holdout_quarters() -> None:
     )
     flags = [q["holdout"] for q in card.quarters]
     assert flags == [False] * 6 + [True] * 2
+
+
+def test_losing_overall_scores_below_steady_even_with_a_positive_median() -> None:
+    # three +50% quarters then -99%: median +50%, but the total is a loss
+    spiky_loser = consistency_score([0.5, 0.5, 0.5, -0.99], top_share=None)
+    steady = consistency_score([0.02, 0.02, 0.02, 0.02], top_share=0.25)
+    assert spiky_loser is not None and steady is not None
+    assert spiky_loser < 0 < steady

@@ -900,9 +900,11 @@ def paper_undeploy(
     force: Annotated[bool, typer.Option(help="Even if its ledger holds a position")] = False,
     config: ConfigOpt = None,
 ) -> None:
-    """Stop trading a version on a symbol. Its paper history is kept."""
+    """Stop trading a version on a symbol. Its paper history is kept. Refused while
+    it has open orders; --force allows a ledger position, which then stays on the
+    exchange: run `incubator kill` before deploying anything else on that symbol."""
     from incubator.paper.ledger import Ledger
-    from incubator.paper.store import PaperStore
+    from incubator.paper.store import OPEN_STATUSES, PaperStore
     from incubator.risk import kill as killsw
 
     cfg = _setup(config)
@@ -917,6 +919,13 @@ def paper_undeploy(
         if not d.active:
             typer.echo(f"deployment #{d.id} is already undeployed")
             return
+        open_orders = store.orders(d.id, statuses=OPEN_STATUSES)
+        if open_orders:
+            # nothing would track them after undeploy (--force does not cover this)
+            raise _fail(
+                f"it has {len(open_orders)} open order(s) on the exchange; "
+                "run `incubator kill` (or start the runner to settle them) first"
+            )
         st = store.load_strategy(d.id)
         if st and Ledger.from_state(st.ledger).qty != 0 and not force:
             raise _fail("its ledger holds a position; close it (incubator kill) or pass --force")

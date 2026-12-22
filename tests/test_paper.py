@@ -591,3 +591,40 @@ def test_ledger_entry_ts_survives_state_and_resets_on_flip() -> None:
     assert led.position.entry_ts == T0 + H
     led.apply_fill("buy", 0.1, 100, 0.0, T0 + 2 * H, "order")
     assert led.position.entry_ts == 0
+
+
+def test_offline_kill_closes_a_shared_symbol_under_its_active_deployment(
+    env: dict[str, Any],
+) -> None:
+    """An undeployed deployment's old state on the same symbol must not own the close."""
+    reg, ex = env["reg"], env["ex"]
+    store = PaperStore(reg)
+    _v1, d1 = paper_version(reg, "BTCUSDT", hold=50)
+    r1 = make_runner(env)
+
+    async def first() -> None:
+        await r1.start()
+        await feed(r1, ex, N_HIST)
+
+    run(first())
+    run(offline_kill(reg, ex, "flatten d1"))
+    store.deactivate_deployment(d1.id, "undeployed")
+    _v2, d2 = paper_version(reg, "BTCUSDT", qty=0.2, hold=50)
+    r2 = make_runner(env)
+
+    async def second() -> None:
+        await r2.start()
+        await feed(r2, ex, N_HIST + 1)
+
+    run(second())
+    assert ex.positions["BTCUSDT"].qty == pytest.approx(0.2)
+    res = run(offline_kill(reg, ex, "test"))
+    assert res["ok"] and ex.positions["BTCUSDT"].qty == 0
+    closes = [o for o in store.orders() if o.tag == "kill switch" and o.created_ts]
+    assert closes[0].deployment_id == d2.id and closes[0].link_id.startswith(f"k{d2.id}-")
+    # the runner restarts with the close booked to d2's ledger: no mismatch
+    env["clock"].ms += 2000
+    r3 = make_runner(env)
+    run(r3.start())
+    assert r3.slots[d2.id].ledger.qty == 0
+    assert not any("mismatch" in a.message for a in reg.list_alerts())

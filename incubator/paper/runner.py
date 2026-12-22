@@ -1028,27 +1028,42 @@ async def offline_kill(
     registry: Registry, exchange: ExchangeAdapter, reason: str
 ) -> dict[str, Any]:
     """Kill switch when no runner is running: cancel every incubator order and close
-    every position on the symbols paper strategies trade. Ledgers catch up from the
-    exchange executions the next time the runner starts."""
+    every position on the symbols paper deployments trade. Ledgers catch up from the
+    exchange executions the next time the runner starts.
+
+    Several states can share a symbol (an undeployed deployment's old state and the
+    active one). The exchange holds one position per symbol, so it is closed once,
+    under the kill id of its owner: the active deployment, else the newest state."""
     store = PaperStore(registry)
     t0 = time.perf_counter()
     problems: list[str] = []
     states = store.list_strategies()
+    active = {d.id for d in store.list_deployments()}
+    by_symbol: dict[str, list[PaperStrategyState]] = {}
     for st in states:
+        by_symbol.setdefault(st.symbol, []).append(st)
+    for sym, group in by_symbol.items():
+        owners = [st for st in group if st.deployment_id in active] or group
+        owner = max(owners, key=lambda st: st.deployment_id)
         try:
-            prefixes = (link_prefix(st.deployment_id), kill_prefix(st.deployment_id))
-            for o in await asyncio.to_thread(exchange.open_orders, st.symbol):
+            prefixes = tuple(
+                p
+                for st in group
+                for p in (link_prefix(st.deployment_id), kill_prefix(st.deployment_id))
+            )
+            for o in await asyncio.to_thread(exchange.open_orders, sym):
                 if o.link_id.startswith(prefixes):
-                    await asyncio.to_thread(exchange.cancel_order, st.symbol, o.link_id)
-            for po in store.orders(st.deployment_id, statuses=OPEN_STATUSES):
-                po.status, po.reason = "cancelled", f"kill switch: {reason}"
-                store.save_order(po)
-            (pos,) = await asyncio.to_thread(exchange.get_positions, [st.symbol])
+                    await asyncio.to_thread(exchange.cancel_order, sym, o.link_id)
+            for st in group:
+                for po in store.orders(st.deployment_id, statuses=OPEN_STATUSES):
+                    po.status, po.reason = "cancelled", f"kill switch: {reason}"
+                    store.save_order(po)
+            (pos,) = await asyncio.to_thread(exchange.get_positions, [sym])
             if abs(pos.qty) > EPS:
-                link = f"{kill_prefix(st.deployment_id)}{int(time.time() * 1000)}"
+                link = f"{kill_prefix(owner.deployment_id)}{int(time.time() * 1000)}"
                 req = OrderRequest(
                     link_id=link,
-                    symbol=st.symbol,
+                    symbol=sym,
                     side="sell" if pos.qty > 0 else "buy",
                     type="market",
                     qty=abs(pos.qty),
@@ -1057,8 +1072,8 @@ async def offline_kill(
                 store.save_order(
                     PaperOrder(
                         link_id=link,
-                        deployment_id=st.deployment_id,
-                        symbol=st.symbol,
+                        deployment_id=owner.deployment_id,
+                        symbol=sym,
                         side=req.side,
                         type="market",
                         qty=req.qty,
@@ -1072,19 +1087,20 @@ async def offline_kill(
                 if kpo:
                     kpo.status, kpo.exchange_id = ex.status, ex.exchange_id
                     store.save_order(kpo)
-                (pos,) = await asyncio.to_thread(exchange.get_positions, [st.symbol])
+                (pos,) = await asyncio.to_thread(exchange.get_positions, [sym])
                 if abs(pos.qty) > EPS:
-                    problems.append(f"{st.symbol} still has {pos.qty:g}")
-            st.status, st.status_reason = "stopped", f"kill switch: {reason}"
-            store.save_strategy(st)
+                    problems.append(f"{sym} still has {pos.qty:g}")
+            for st in group:
+                st.status, st.status_reason = "stopped", f"kill switch: {reason}"
+                store.save_strategy(st)
         except ExchangeError as e:
-            problems.append(f"#{st.deployment_id} {st.symbol}: {e}")
+            problems.append(f"#{owner.deployment_id} {sym}: {e}")
     secs = time.perf_counter() - t0
     result = {
         "ts": int(time.time() * 1000),
         "ok": not problems,
         "seconds": round(secs, 2),
-        "detail": "; ".join(problems) or f"{len(states)} strategies flattened",
+        "detail": "; ".join(problems) or f"{len(by_symbol)} symbols flattened",
     }
     registry.set_flag(killsw.KILL_DONE, json.dumps(result))
     registry.clear_flag(killsw.KILL)
