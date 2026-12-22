@@ -1,0 +1,38 @@
+# Paper runner + dashboard. See README, "Running with Docker".
+#   docker compose up -d --build        start both
+#   docker compose run --rm runner incubator kill
+name: incubator
+
+x-app: &app
+  build: .
+  image: incubator:latest
+  init: true
+  volumes:
+    - data:/app/data          # registry.db and candles (a named volume: SQLite WAL is not
+    - logs:/app/logs          #   safe on Docker Desktop bind mounts from Windows/macOS)
+    - ./config:/app/config:ro # edit config/default.yaml without rebuilding
+
+services:
+  runner:
+    <<: *app
+    command: ["incubator", "paper", "start"]
+    env_file: .env            # demo keys: only the runner gets them
+    # restart after a crash (state is recovered), not after `paper stop` or a kill (exit 0)
+    restart: on-failure:5
+    stop_grace_period: 30s    # SIGTERM -> graceful stop; positions keep their stops
+
+  dashboard:
+    <<: *app
+    command: ["incubator", "dashboard", "--host", "0.0.0.0", "--port", "8000"]
+    ports:
+      - "127.0.0.1:8000:8000" # this machine only
+    restart: unless-stopped
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request as u; u.urlopen('http://127.0.0.1:8000/api/health', timeout=3)"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+
+volumes:
+  data:
+  logs:

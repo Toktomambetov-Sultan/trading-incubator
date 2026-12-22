@@ -4,11 +4,13 @@ is sent) and every execution applied."""
 
 from __future__ import annotations
 
+from collections.abc import Sequence
 from typing import Any
 
 from pydantic import BaseModel
 from sqlalchemy import select
 
+from incubator.core.models import Trade
 from incubator.registry.db import PaperFillRow, PaperOrderRow, PaperStrategyRow
 from incubator.registry.repo import Registry, now_ms
 
@@ -121,6 +123,18 @@ class PaperStore:
     def add_fill(self, **kw: Any) -> None:
         with self.registry.session() as s:
             s.add(PaperFillRow(**kw))
+
+    def book_fill(
+        self, fill: dict[str, Any], state: PaperStrategyState, trades: Sequence[Trade] = ()
+    ) -> None:
+        """Record an execution together with the strategy state it produced (ledger,
+        fill cursor) and the trades it closed, in ONE transaction. A crash can then
+        never leave a fill marked as seen while the ledger misses it, or the reverse."""
+        with self.registry.session() as s:
+            s.add(PaperFillRow(**fill))
+            s.merge(PaperStrategyRow(**{**state.model_dump(), "updated_ts": now_ms()}))
+            if trades:
+                self.registry.append_paper(state.run_id, trades=trades, session=s)
 
     def fills(self, version_id: int, limit: int = 50) -> list[dict[str, Any]]:
         with self.registry.session() as s:

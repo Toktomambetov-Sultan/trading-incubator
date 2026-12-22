@@ -14,7 +14,6 @@ error, as on a network timeout).
 
 from __future__ import annotations
 
-import itertools
 import threading
 from dataclasses import dataclass, field
 from decimal import Decimal
@@ -66,12 +65,28 @@ class SimExchange:
         self.lose_next_response = False
         self.calls: list[str] = []
         self.leverage: dict[str, float] = {}
-        self._seq = itertools.count(1)
+        self._seq = 0
         self._lock = threading.RLock()
         self._on_bar: BarCallback | None = None
         self._on_nudge: NudgeCallback | None = None
 
     # ---------- helpers ----------
+
+    def _next_id(self) -> int:
+        self._seq += 1
+        return self._seq
+
+    def __getstate__(self) -> dict[str, object]:
+        # picklable (the crash drill keeps the exchange in a file): no lock, no callbacks
+        state = self.__dict__.copy()
+        for k in ("_lock", "_on_bar", "_on_nudge"):
+            state.pop(k, None)
+        return state
+
+    def __setstate__(self, state: dict[str, object]) -> None:
+        self.__dict__.update(state)
+        self._lock = threading.RLock()
+        self._on_bar = self._on_nudge = None
 
     def _enter(self, name: str) -> None:
         self.calls.append(name)
@@ -106,7 +121,7 @@ class SimExchange:
             p.qty = new
         self.fills.append(
             ExFill(
-                exec_id=f"e{next(self._seq)}",
+                exec_id=f"e{self._next_id()}",
                 link_id=link,
                 symbol=s,
                 side="buy" if side == "buy" else "sell",
@@ -208,7 +223,7 @@ class SimExchange:
             qty = self._round_qty(req.symbol, req.qty)
             o = ExOrder(
                 link_id=req.link_id,
-                exchange_id=f"x{next(self._seq)}",
+                exchange_id=f"x{self._next_id()}",
                 symbol=req.symbol,
                 side=req.side,
                 type=req.type,

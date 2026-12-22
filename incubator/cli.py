@@ -607,10 +607,13 @@ def report(
 
 @app.command("dashboard")
 def dashboard(
-    port: Annotated[int, typer.Option(help="Port on 127.0.0.1")] = 8000,
+    port: Annotated[int, typer.Option(help="Port")] = 8000,
+    host: Annotated[
+        str, typer.Option(help="Interface; 0.0.0.0 only inside a container")
+    ] = "127.0.0.1",
     config: ConfigOpt = None,
 ) -> None:
-    """Serve the dashboard API (and the built web UI, if present) on 127.0.0.1."""
+    """Serve the dashboard API (and the built web UI, if present), on 127.0.0.1 by default."""
     import uvicorn
 
     from incubator.dashboard.api import WEB_OUT, create_app
@@ -620,8 +623,8 @@ def dashboard(
         typer.echo(
             "web UI not built (cd web && npm install && npm run build); serving the API only"
         )
-    typer.echo(f"dashboard on http://127.0.0.1:{port}  (API docs at /api/docs)")
-    uvicorn.run(create_app(cfg), host="127.0.0.1", port=port, log_level="warning")
+    typer.echo(f"dashboard on http://{host}:{port}  (API docs at /api/docs)")
+    uvicorn.run(create_app(cfg), host=host, port=port, log_level="warning")
 
 
 # ---------- paper trading and kill switch ----------
@@ -664,10 +667,12 @@ def paper_start(
 ) -> None:
     """Run every strategy in stage paper until stopped (Ctrl+C, `paper stop` or `kill`)."""
     import asyncio
+    import contextlib
+    import signal
 
     from incubator.core.alerts import Alerter
     from incubator.core.config import Secrets
-    from incubator.paper.runner import PaperRunner, StartupError
+    from incubator.paper.runner import PaperRunner, StartupError, offline_kill
     from incubator.risk import kill as killsw
 
     cfg = load_config(config)
@@ -675,19 +680,35 @@ def paper_start(
     reg = Registry(cfg.registry.path)
     try:
         if killsw.runner_alive(reg):
-            raise _fail("a paper runner is already running")
+            typer.echo("found a recent runner heartbeat; checking whether that runner is alive")
+            if killsw.runner_still_beating(reg):
+                raise _fail("a paper runner is already running")
         reg.clear_flag(killsw.STOP)
-        if killsw.kill_requested(reg):
-            raise _fail(
-                "the kill flag is set; run `incubator kill` to finish it, or `paper reset-kill`"
-            )
         ex = exchange_factory(simulate)
+        pending = killsw.kill_requested(reg)
+        if pending:
+            # a kill was asked for while no runner was alive (e.g. just after a crash):
+            # carry it out instead of trading
+            reason = str(pending.get("reason", "kill"))
+            typer.echo(f"a kill is pending ({reason}); flattening everything instead of starting")
+            res = asyncio.run(offline_kill(reg, ex, reason))
+            typer.echo(f"{'done' if res['ok'] else 'PROBLEMS'}: {res['detail']}")
+            raise typer.Exit(0 if res["ok"] else 1)
         runner = PaperRunner(cfg, reg, ex, Alerter(reg, cfg.alerts, Secrets()), version_ids=version)
         typer.echo(
             f"paper runner starting on {ex.name}; stop with Ctrl+C or `incubator paper stop`"
         )
+
+        async def main() -> str:
+            # `docker compose stop` sends SIGTERM: stop as gracefully as on Ctrl+C
+            with contextlib.suppress(NotImplementedError, AttributeError):  # Windows
+                asyncio.get_running_loop().add_signal_handler(
+                    signal.SIGTERM, runner.request_stop, "SIGTERM"
+                )
+            return await runner.run()
+
         try:
-            reason = asyncio.run(runner.run())
+            reason = asyncio.run(main())
         except StartupError as e:
             raise _fail(str(e)) from e
         except KeyboardInterrupt:

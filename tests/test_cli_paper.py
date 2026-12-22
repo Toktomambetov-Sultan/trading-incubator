@@ -76,13 +76,45 @@ def test_status_reset_and_offline_kill(
     assert PaperStore(env["reg"]).load_strategy(vid) is None
 
 
-def test_kill_flag_blocks_start_until_reset(env: dict[str, Any], tmp_path: Path) -> None:
+def test_start_carries_out_a_pending_kill(
+    env: dict[str, Any], tmp_path: Path, monkeypatch: Any
+) -> None:
     cfg = _config(env, tmp_path)
-    killsw.request_kill(env["reg"], "left over", "test")
+    monkeypatch.setattr(cli, "exchange_factory", lambda simulate: env["ex"])
+    _open_trade(env)
+    # pressed while no runner was alive (e.g. right after a crash)
+    killsw.request_kill(env["reg"], "pressed during a crash", "dashboard")
     out = cli_runner.invoke(cli.app, ["paper", "start", "--config", str(cfg)])
-    assert out.exit_code == 1 and "kill flag is set" in out.output
+    assert out.exit_code == 0, out.output
+    assert "kill is pending" in out.output and "done" in out.output
+    assert env["ex"].positions["BTCUSDT"].qty == 0
+    assert killsw.kill_requested(env["reg"]) is None
+
+    killsw.request_kill(env["reg"], "left over", "test")
     out = cli_runner.invoke(cli.app, ["paper", "reset-kill", "--config", str(cfg)])
     assert out.exit_code == 0 and killsw.kill_requested(env["reg"]) is None
+
+
+def test_stale_heartbeat_from_a_crashed_runner_does_not_block_start(
+    env: dict[str, Any],
+) -> None:
+    reg = env["reg"]
+    paper_version(reg)
+    r = make_runner(env)
+    run(r.start())
+    r.heartbeat()  # then the process "dies": nobody rewrites it
+    waited: list[float] = []
+    assert not killsw.runner_still_beating(reg, sleep=waited.append)
+    assert waited == [5.0]
+
+    def live(s: float) -> None:  # a live runner rewrites it meanwhile
+        time.sleep(0.01)
+        r.heartbeat()
+
+    assert killsw.runner_still_beating(reg, sleep=live)
+    reg.clear_flag(killsw.HEARTBEAT)
+    assert not killsw.runner_still_beating(reg, sleep=waited.append)
+    assert waited == [5.0]  # no heartbeat at all: no wait
 
 
 def test_kill_command_stops_a_running_runner(

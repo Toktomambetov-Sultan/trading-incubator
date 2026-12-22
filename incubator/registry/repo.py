@@ -391,21 +391,35 @@ class Registry:
         metrics: dict[str, Any] | None = None,
         end_ts: int | None = None,
         status: str | None = None,
+        session: Session | None = None,
     ) -> None:
-        with self.session() as s:
-            row = s.get(RunRow, run_id)
-            if row is None:
-                raise KeyError(f"no run {run_id}")
-            self._insert_trades(s, run_id, trades)
-            row.n_trades += len(trades)
-            for ts, eq in equity:
-                s.merge(EquityRow(run_id=run_id, ts=ts, equity=eq))
-            if metrics is not None:
-                row.metrics = metrics
-            if end_ts is not None:
-                row.end_ts = end_ts
-            if status is not None:
-                row.status = status
+        """Add to a paper run. Pass `session` to make it part of a larger transaction."""
+        if session is None:
+            with self.session() as s:
+                self.append_paper(
+                    run_id,
+                    trades=trades,
+                    equity=equity,
+                    metrics=metrics,
+                    end_ts=end_ts,
+                    status=status,
+                    session=s,
+                )
+            return
+        s = session
+        row = s.get(RunRow, run_id)
+        if row is None:
+            raise KeyError(f"no run {run_id}")
+        self._insert_trades(s, run_id, trades)
+        row.n_trades += len(trades)
+        for ts, eq in equity:
+            s.merge(EquityRow(run_id=run_id, ts=ts, equity=eq))
+        if metrics is not None:
+            row.metrics = metrics
+        if end_ts is not None:
+            row.end_ts = end_ts
+        if status is not None:
+            row.status = status
 
     # ---------- sweeps ----------
 

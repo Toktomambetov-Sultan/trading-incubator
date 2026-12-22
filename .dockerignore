@@ -1,0 +1,19 @@
+# never in the image: secrets, local data, build output, tooling
+.env
+.env.*
+!.env.example
+.git
+.venv
+data
+logs
+docs
+tests
+web/node_modules
+web/.next
+web/out
+**/__pycache__
+.pytest_cache
+.mypy_cache
+.ruff_cache
+.coverage
+htmlcov

@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import json
 import time
+from collections.abc import Callable
 
 from incubator.registry.repo import Registry
 
@@ -39,3 +40,18 @@ def runner_alive(registry: Registry, max_age_s: float = 10.0) -> dict[str, objec
     hb: dict[str, object] = json.loads(f[0])
     age = time.time() * 1000 - f[1]
     return hb if age <= max_age_s * 1000 else None
+
+
+def runner_still_beating(
+    registry: Registry, wait_s: float = 5.0, sleep: Callable[[float], None] = time.sleep
+) -> bool:
+    """True when another runner is really alive: its heartbeat is fresh AND still
+    advancing. A runner that crashed leaves a fresh-looking heartbeat behind for a
+    few seconds; a live one rewrites it every 2 s, so waiting `wait_s` tells them apart."""
+    if not runner_alive(registry):
+        return False
+    f = registry.get_flag(HEARTBEAT)
+    first = f[1] if f else 0
+    sleep(wait_s)
+    f = registry.get_flag(HEARTBEAT)
+    return f is not None and f[1] != first and runner_alive(registry) is not None

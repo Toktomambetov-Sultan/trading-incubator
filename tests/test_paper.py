@@ -373,7 +373,8 @@ def test_position_without_stop_gets_it_restored(env: dict[str, Any]) -> None:
 def test_kill_flattens_everything(env: dict[str, Any]) -> None:
     reg, ex = env["reg"], env["ex"]
     v1 = paper_version(reg, "BTCUSDT", hold=50)
-    v2 = paper_version(reg, "ETHUSDT", hold=50)
+    v2 = paper_version(reg, "ETHUSDT", hold=51)
+    assert v1.id != v2.id
     r = make_runner(env)
 
     async def go() -> dict[str, Any]:

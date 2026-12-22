@@ -17,7 +17,7 @@ Live trading is disabled in v1. The app refuses to load with
 | 3. Evaluation and registry | done |
 | 4. Dashboard | done |
 | 5. Paper trading on Bybit demo | done (48-hour demo soak pending a Read-Write demo key) |
-| 6. Hardening | next |
+| 6. Hardening | done |
 
 ## Setup
 
@@ -321,9 +321,9 @@ dashboard button then answers that you must run `incubator kill` yourself.
 
 A killed strategy stays stopped. To trade it again, check the account, then
 `uv run incubator paper reset <version id>` (keeps the old run as history) and
-`paper start`. A kill flag left set (for example after a failed kill) blocks
-`paper start`. `incubator kill` finishes it; `paper reset-kill` clears it
-without doing anything.
+`paper start`. If a kill is pending when `paper start` runs (say, the button was
+pressed just after a crash), it carries out the kill instead of trading.
+`paper reset-kill` clears a pending kill without doing anything.
 
 ### Alerts
 
@@ -331,6 +331,53 @@ Every event (start, stop, fills, risk breaches, mismatches, kills, a daily
 summary) goes to the **Alerts** page and the log. If `TELEGRAM_BOT_TOKEN` and
 `TELEGRAM_CHAT_ID` are set, it also goes to Telegram (`alerts:` in the config
 switches fill messages and the daily summary off).
+
+## Running with Docker
+
+`compose.yaml` runs two services from one image: **runner** (`paper start`) and
+**dashboard** (on http://127.0.0.1:8000, reachable from this machine only).
+Only the runner gets `.env`; the dashboard never sees the keys.
+
+```sh
+docker compose up -d --build          # build and start both (also after code changes)
+docker compose logs -f runner
+docker compose run --rm runner incubator paper status
+docker compose run --rm runner incubator kill     # kill switch (or the dashboard button)
+docker compose stop runner            # graceful stop; positions keep their stop-loss
+docker compose down                   # stop everything (data stays in the volume)
+```
+
+- Data lives in the named volume `incubator_data`, not in `./data`: SQLite's
+  WAL mode is not safe on Docker Desktop bind mounts from Windows or macOS.
+  Copy an existing local registry and candles into it once:
+
+  ```sh
+  docker compose run --rm --no-deps -v ./data:/seed:ro dashboard sh -c "cp -a /seed/. /app/data/"
+  ```
+
+  Research commands run the same way, for example
+  `docker compose run --rm runner incubator promote ma_cross -p fast=40 ...`.
+- `./config` is mounted read-only, so config changes need only
+  `docker compose up -d` (the runner reads its config at start).
+- Restart policy: the runner restarts after a crash (up to 5 times) and recovers
+  its state. It stays down after `paper stop`, `docker compose stop` or a kill
+  switch, because those exit cleanly.
+- After rebuilding the image, use `docker compose up -d --build`.
+  `docker restart` keeps the old image.
+
+## Operations runbook
+
+| You see | What it means | What to do |
+|---|---|---|
+| Dashboard: runner "not running" | the runner stopped or crashed | `docker compose logs runner`; `docker compose up -d` |
+| Alert "ledger mismatch" | the exchange position differs from the ledger (manual trade on the demo account, missed fill) | look at the account on bybit.com; the strategy is stopped; if it does not clear at the next reconcile the kill switch fires |
+| Alert "position had no stop-loss on the exchange; restored it" | someone removed the stop on bybit.com, or setting it failed | nothing; check why if it repeats |
+| Alert "paused: daily loss ..." | daily loss limit hit | nothing; it resumes the next UTC day |
+| Alert "retired: drawdown ..." | max drawdown hit | position closed, version retired; review it on the dashboard |
+| Alert "kill switch (...)" | someone pressed kill, or the account drawdown / API error limit fired | check the account is flat; `paper reset <id>` for each strategy to trade again |
+| Alert "strategy raised ...; stopped" | a bug in the strategy code | fix the code; changed code is a new version, which goes through the gates again |
+| "a kill is pending" | kill requested while no runner was alive | `paper start` carries it out, or run `incubator kill` |
+| Startup refused: read-only key / withdraw permission / environment | key problem | create a demo key as in [Keys](#keys) |
 
 ## Writing a strategy
 
@@ -400,10 +447,23 @@ Rules:
 ## Development
 
 ```sh
-uv run pytest                     # tests
+uv run pytest                     # all tests (about a minute)
 uv run ruff check . && uv run ruff format --check .
 uv run mypy incubator             # core/ is checked with --strict
+
+# coverage of the core, backtest and risk code (must stay at 80% or more)
+uv run pytest --cov=incubator.core --cov=incubator.backtest --cov=incubator.risk --cov-fail-under=80
 ```
+
+`tests/test_crash_recovery.py` is the restart-recovery drill. A worker process
+trades two strategies against a simulated exchange kept in a file, and the test
+kills it at random moments, six times. Each time it restarts the runner and
+checks that:
+
+- no order is orphaned or stuck "submitting";
+- every ledger equals its exchange position;
+- every open position has a stop-loss;
+- every execution is booked exactly once.
 
 ## Layout
 
@@ -422,5 +482,6 @@ incubator/
   cli.py
 tests/
 web/           Next.js dashboard UI (static export served by `incubator dashboard`)
+Dockerfile, compose.yaml   runner and dashboard services
 config/default.yaml
 ```

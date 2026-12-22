@@ -586,20 +586,31 @@ class PaperRunner:
                 continue
             ours = self._owns(slot, f)
             reason = self._reason(f)
-            self.store.add_fill(
-                exec_id=f.exec_id,
-                version_id=slot.vid if ours else -1,
-                link_id=f.link_id,
-                symbol=f.symbol,
-                side=f.side,
-                qty=f.qty,
-                price=f.price,
-                fee=f.fee,
-                exec_type=f.exec_type,
-                reason=reason,
-                ts=f.ts,
-            )
+            closed: list[Trade] = []
             slot.state.fill_cursor_ts = max(slot.state.fill_cursor_ts, f.ts)
+            if ours and f.exec_type == "Funding":
+                slot.ledger.apply_funding(f.fee)
+            elif ours:
+                closed = slot.ledger.apply_fill(f.side, f.qty, f.price, f.fee, f.ts, reason)
+            # the fill, the ledger it produced and the trades it closed commit together
+            slot.state.ledger = slot.ledger.to_state()
+            self.store.book_fill(
+                {
+                    "exec_id": f.exec_id,
+                    "version_id": slot.vid if ours else -1,
+                    "link_id": f.link_id,
+                    "symbol": f.symbol,
+                    "side": f.side,
+                    "qty": f.qty,
+                    "price": f.price,
+                    "fee": f.fee,
+                    "exec_type": f.exec_type,
+                    "reason": reason,
+                    "ts": f.ts,
+                },
+                slot.state,
+                closed,
+            )
             if not ours:
                 self._alert(
                     "warning",
@@ -608,14 +619,11 @@ class PaperRunner:
                 )
                 continue
             if f.exec_type == "Funding":
-                slot.ledger.apply_funding(f.fee)
                 continue
-            closed = slot.ledger.apply_fill(f.side, f.qty, f.price, f.fee, f.ts, reason)
             if f.link_id:
                 touched.add(f.link_id)
             if closed:
                 slot.trades.extend(closed)
-                self.registry.append_paper(slot.state.run_id, trades=closed)
             fill = Fill(
                 order_id=f.link_id or None,
                 ts=f.ts,
@@ -949,6 +957,10 @@ class PaperRunner:
         while True:
             await asyncio.sleep(self.cfg.paper.reconcile_seconds)
             await self.reconcile()
+
+    def request_stop(self, reason: str = "stop requested") -> None:
+        """Ask the main loop to stop gracefully (used by the SIGTERM handler)."""
+        self._stop_reason = self._stop_reason or reason
 
     async def run(self) -> str:
         """Start, then trade until stopped or killed. Returns why it stopped."""
