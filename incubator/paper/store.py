@@ -1,6 +1,6 @@
 """Persistence of the paper runner's state in the registry database, so the
-runner survives restarts: per-strategy ledgers, every order (written before it
-is sent) and every execution applied."""
+runner survives restarts: deployments (a version on a symbol), their ledgers,
+every order (written before it is sent) and every execution applied."""
 
 from __future__ import annotations
 
@@ -11,15 +11,29 @@ from pydantic import BaseModel
 from sqlalchemy import select
 
 from incubator.core.models import Trade
-from incubator.registry.db import PaperFillRow, PaperOrderRow, PaperStrategyRow
+from incubator.registry.db import (
+    PaperDeploymentRow,
+    PaperFillRow,
+    PaperOrderRow,
+    PaperStrategyRow,
+)
 from incubator.registry.repo import Registry, now_ms
 
 OPEN_STATUSES = ("submitting", "open")
 
 
+class DeploymentInfo(BaseModel):
+    id: int
+    version_id: int
+    symbol: str
+    active: bool
+    reason: str
+    created_ts: int
+
+
 class PaperOrder(BaseModel):
     link_id: str
-    version_id: int
+    deployment_id: int
     exchange_id: str = ""
     symbol: str
     side: str
@@ -39,6 +53,7 @@ class PaperOrder(BaseModel):
 
 
 class PaperStrategyState(BaseModel):
+    deployment_id: int
     version_id: int
     run_id: str
     symbol: str
@@ -60,25 +75,66 @@ class PaperStore:
     def __init__(self, registry: Registry) -> None:
         self.registry = registry
 
-    # strategies
+    # deployments
 
-    def load_strategy(self, version_id: int) -> PaperStrategyState | None:
+    def create_deployment(self, version_id: int, symbol: str) -> DeploymentInfo:
+        """Assign a version to a symbol; a symbol has at most one active deployment."""
         with self.registry.session() as s:
-            row = s.get(PaperStrategyRow, version_id)
+            holder = s.scalars(
+                select(PaperDeploymentRow).where(
+                    PaperDeploymentRow.symbol == symbol, PaperDeploymentRow.active.is_(True)
+                )
+            ).first()
+            if holder is not None:
+                raise ValueError(
+                    f"{symbol} is already traded by deployment #{holder.id} "
+                    f"(version #{holder.version_id}); undeploy it first"
+                )
+            row = PaperDeploymentRow(
+                version_id=version_id, symbol=symbol, active=True, reason="", created_ts=now_ms()
+            )
+            s.add(row)
+            s.flush()
+            return DeploymentInfo.model_validate(row, from_attributes=True)
+
+    def list_deployments(self, active_only: bool = True) -> list[DeploymentInfo]:
+        q = select(PaperDeploymentRow).order_by(PaperDeploymentRow.id)
+        if active_only:
+            q = q.where(PaperDeploymentRow.active.is_(True))
+        with self.registry.session() as s:
+            return [DeploymentInfo.model_validate(r, from_attributes=True) for r in s.scalars(q)]
+
+    def get_deployment(self, deployment_id: int) -> DeploymentInfo | None:
+        with self.registry.session() as s:
+            row = s.get(PaperDeploymentRow, deployment_id)
+            return DeploymentInfo.model_validate(row, from_attributes=True) if row else None
+
+    def deactivate_deployment(self, deployment_id: int, reason: str) -> None:
+        with self.registry.session() as s:
+            row = s.get(PaperDeploymentRow, deployment_id)
+            if row is None:
+                raise KeyError(f"no deployment #{deployment_id}")
+            row.active, row.reason = False, reason
+
+    # strategy state, one per deployment
+
+    def load_strategy(self, deployment_id: int) -> PaperStrategyState | None:
+        with self.registry.session() as s:
+            row = s.get(PaperStrategyRow, deployment_id)
             return PaperStrategyState.model_validate(row, from_attributes=True) if row else None
 
     def list_strategies(self) -> list[PaperStrategyState]:
         with self.registry.session() as s:
-            rows = s.scalars(select(PaperStrategyRow).order_by(PaperStrategyRow.version_id))
+            rows = s.scalars(select(PaperStrategyRow).order_by(PaperStrategyRow.deployment_id))
             return [PaperStrategyState.model_validate(r, from_attributes=True) for r in rows]
 
     def save_strategy(self, st: PaperStrategyState) -> None:
         with self.registry.session() as s:
             s.merge(PaperStrategyRow(**{**st.model_dump(), "updated_ts": now_ms()}))
 
-    def delete_strategy(self, version_id: int) -> None:
+    def delete_strategy(self, deployment_id: int) -> None:
         with self.registry.session() as s:
-            row = s.get(PaperStrategyRow, version_id)
+            row = s.get(PaperStrategyRow, deployment_id)
             if row is not None:
                 s.delete(row)
 
@@ -100,13 +156,13 @@ class PaperStore:
 
     def orders(
         self,
-        version_id: int | None = None,
+        deployment_id: int | None = None,
         statuses: tuple[str, ...] | None = None,
         limit: int | None = None,
     ) -> list[PaperOrder]:
         q = select(PaperOrderRow).order_by(PaperOrderRow.created_ts.desc())
-        if version_id is not None:
-            q = q.where(PaperOrderRow.version_id == version_id)
+        if deployment_id is not None:
+            q = q.where(PaperOrderRow.deployment_id == deployment_id)
         if statuses:
             q = q.where(PaperOrderRow.status.in_(statuses))
         if limit:
@@ -136,11 +192,11 @@ class PaperStore:
             if trades:
                 self.registry.append_paper(state.run_id, trades=trades, session=s)
 
-    def fills(self, version_id: int, limit: int = 50) -> list[dict[str, Any]]:
+    def fills(self, deployment_id: int, limit: int = 50) -> list[dict[str, Any]]:
         with self.registry.session() as s:
             rows = s.scalars(
                 select(PaperFillRow)
-                .where(PaperFillRow.version_id == version_id)
+                .where(PaperFillRow.deployment_id == deployment_id)
                 .order_by(PaperFillRow.ts.desc())
                 .limit(limit)
             )

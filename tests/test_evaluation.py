@@ -30,7 +30,8 @@ from incubator.evaluation.sweep import (
     score,
 )
 from incubator.evaluation.walkforward import make_folds, walk_forward
-from incubator.registry.repo import Registry, SweepPoint
+from incubator.paper.store import PaperStore
+from incubator.registry.repo import GateCheck, GateResult, Registry, SweepPoint
 from incubator.strategies.ma_cross import MaCross
 from tests.helpers import T0, H, instrument, random_walk
 
@@ -324,6 +325,7 @@ def test_promote_through_the_pipeline(evaluator: Evaluator) -> None:
     out = evaluator.promote(v.id)
     assert out.gate.gate == "G2"
     assert out.promoted and out.version.stage == "paper", out.gate.failed()
+    assert "BTCUSDT" in out.deployed
     purposes = {r.purpose for r in evaluator.registry.list_runs(version_id=v.id)}
     assert {"g1", "holdout", "fees2x", "symbol:BTCUSDT", "symbol:ETHUSDT"} <= purposes
     assert {"full:BTCUSDT", "full:ETHUSDT"} <= purposes
@@ -409,3 +411,32 @@ def test_consistent_symbols_requires_own_symbol() -> None:
     assert not symbols_check("BTCUSDT", ["ETHUSDT", "SOLUSDT"], 2).passed
     assert not symbols_check("BTCUSDT", ["BTCUSDT"], 2).passed
     assert symbols_check("BTCUSDT", ["BTCUSDT", "SOLUSDT"], 2).passed
+
+
+def test_promote_to_paper_deploys_passing_free_symbols_and_skips_taken(
+    evaluator: Evaluator, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    reg = evaluator.registry
+    store = PaperStore(reg)
+    other = evaluator.register(MaCross, {"fast": 20, "slow": 60}, "ETHUSDT", Timeframe.H1)
+    reg.set_stage(other.id, "paper", "test")
+    taken = store.create_deployment(other.id, "ETHUSDT")
+    v = evaluator.register(MaCross, {"fast": 10, "slow": 50}, "BTCUSDT", Timeframe.H1)
+    reg.set_stage(v.id, "validation", "test")
+
+    def fake_g2(version: object, on_progress: object = None) -> GateResult:
+        reg.save_robustness(v.id, {"passing_symbols": ["ETHUSDT", "BTCUSDT", "SOLUSDT"]})
+        return GateResult(
+            version_id=v.id,
+            gate="G2",
+            passed=True,
+            checks=[GateCheck(name="fake", passed=True, value=1, threshold=1)],
+        )
+
+    monkeypatch.setattr(evaluator, "evaluate_g2", fake_g2)
+    out = evaluator.promote(v.id)
+    assert out.promoted and out.version.stage == "paper"
+    assert out.deployed == ["BTCUSDT", "SOLUSDT"]  # own symbol first, then the report's order
+    assert set(out.skipped) == {"ETHUSDT"} and f"#{taken.id}" in out.skipped["ETHUSDT"]
+    mine = [d for d in store.list_deployments() if d.version_id == v.id]
+    assert sorted(d.symbol for d in mine) == ["BTCUSDT", "SOLUSDT"]

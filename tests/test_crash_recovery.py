@@ -25,9 +25,12 @@ ROOT = Path(__file__).resolve().parents[1]
 
 def _setup(workdir: Path) -> dict[str, int]:
     reg = Registry(workdir / "reg.db")
-    # different params, so two distinct versions (a version's identity has no symbol)
-    vids = {s: paper_version(reg, s, hold=2 + n).id for n, s in enumerate(SYMBOLS)}
-    assert len(set(vids.values())) == len(SYMBOLS)
+    # ONE version deployed on both symbols: two slots that must not mix up their orders
+    v, d = paper_version(reg, SYMBOLS[0], hold=3)
+    dids = {SYMBOLS[0]: d.id}
+    for s in SYMBOLS[1:]:
+        dids[s] = PaperStore(reg).create_deployment(v.id, s).id
+    assert len(set(dids.values())) == len(SYMBOLS)
     reg.close()
     ex = SimExchange(
         instruments={s: instrument().model_copy(update={"symbol": s}) for s in SYMBOLS}
@@ -37,7 +40,7 @@ def _setup(workdir: Path) -> dict[str, int]:
         ex.candles[(s, Timeframe.H1)] = candles(N_HIST, T0)
         ex.set_price(s, 100.0, now)
     (workdir / "exchange.pkl").write_bytes(pickle.dumps(ex))
-    return vids
+    return dids
 
 
 def _crash_worker(workdir: Path, seed: int, run_for: float) -> None:
@@ -59,7 +62,7 @@ def _crash_worker(workdir: Path, seed: int, run_for: float) -> None:
         proc.wait(10)
 
 
-def _check_recovered(workdir: Path, vids: dict[str, int]) -> int:
+def _check_recovered(workdir: Path, dids: dict[str, int]) -> int:
     """Restart in this process and check every invariant. Returns fills so far."""
     reg = Registry(workdir / "reg.db")
     fex = FileExchange(workdir / "exchange.pkl")
@@ -67,8 +70,8 @@ def _check_recovered(workdir: Path, vids: dict[str, int]) -> int:
     asyncio.run(r.start())
     ex = fex.load()
     store = PaperStore(reg)
-    for s, vid in vids.items():
-        slot = r.slots[vid]
+    for s, did in dids.items():
+        slot = r.slots[did]
         assert slot.state.status == "running", slot.state.status_reason
         # ledger == exchange, and an open position always has its stop-loss
         pos = ex.positions.get(s)
@@ -77,24 +80,24 @@ def _check_recovered(workdir: Path, vids: dict[str, int]) -> int:
         if qty:
             assert pos is not None and pos.sl is not None, f"{s} position without stop-loss"
         # every order is settled: nothing stuck "submitting", open here == open there
-        mine = store.orders(vid, statuses=OPEN_STATUSES)
+        mine = store.orders(did, statuses=OPEN_STATUSES)
         assert not [o for o in mine if o.status == "submitting"]
         open_there = {k for k, o in ex.orders.items() if o.status == "open" and o.symbol == s}
         assert {o.link_id for o in mine} == open_there
     # every exchange execution is booked exactly once
-    booked = sum(len(store.fills(vid, limit=100_000)) for vid in vids.values())
+    booked = sum(len(store.fills(did, limit=100_000)) for did in dids.values())
     assert booked == len(ex.fills)
     reg.close()
     return booked
 
 
 def test_killing_the_runner_process_mid_trade_leaves_no_orphans(tmp_path: Path) -> None:
-    vids = _setup(tmp_path)
+    dids = _setup(tmp_path)
     rnd = random.Random(7)
     fills = 0
     for round_ in range(6):
         _crash_worker(tmp_path, seed=round_, run_for=rnd.uniform(0.3, 2.0))
-        fills = _check_recovered(tmp_path, vids)
+        fills = _check_recovered(tmp_path, dids)
     assert fills > 4, "the drill should have traded"
 
     # and the kill switch still flattens everything after all that

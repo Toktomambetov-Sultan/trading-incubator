@@ -517,6 +517,10 @@ def promote(
         _print_gate(out.gate)
         if out.promoted:
             typer.echo(f"promoted {v.label}: {v.stage} -> {out.version.stage}")
+            if out.deployed:
+                typer.echo(f"deployed in paper on {', '.join(out.deployed)}")
+            for sym, why in out.skipped.items():
+                typer.echo(f"not deployed on {sym}: {why}")
         else:
             failed = ", ".join(c.name for c in out.gate.failed())
             typer.echo(f"not promoted: {out.gate.gate} failed on {failed}", err=True)
@@ -802,22 +806,38 @@ def paper_status(config: ConfigOpt = None) -> None:
     try:
         hb = killsw.runner_alive(reg)
         typer.echo(f"runner: {'running on ' + str(hb.get('exchange')) if hb else 'not running'}")
-        for st in PaperStore(reg).list_strategies():
-            led = Ledger.from_state(st.ledger)
-            v = reg.get_version(st.version_id)
-            name = f"#{st.version_id} {v.strategy if v else '?'}"
-            typer.echo(
-                f"  {name:<22} {st.symbol:<9} {st.timeframe:<4} {st.status:<8} "
-                f"position {led.qty:g}  wallet {led.wallet:.2f}  run {st.run_id}"
-                + (f"  ({st.status_reason})" if st.status_reason else "")
+        store = PaperStore(reg)
+        states = {st.deployment_id: st for st in store.list_strategies()}
+        deps = store.list_deployments(active_only=False)
+        shown = [d for d in deps if d.active or d.id in states]
+        if not shown:
+            typer.echo("  no deployments; promote a version to paper or run `paper deploy`")
+        for d in shown:
+            v = reg.get_version(d.version_id)
+            name = (
+                f"#{d.id} {v.strategy if v else '?'} v{v.version if v else '?'} (#{d.version_id})"
             )
+            line = f"  {name} {d.symbol:<9}"
+            st = states.get(d.id)
+            if st is None:
+                line += " not started yet"
+            else:
+                led = Ledger.from_state(st.ledger)
+                line += (
+                    f" {st.timeframe:<4} {st.status:<8} position {led.qty:g}  "
+                    f"wallet {led.wallet:.2f}  run {st.run_id}"
+                    + (f"  ({st.status_reason})" if st.status_reason else "")
+                )
+            if not d.active:
+                line += f"  [undeployed: {d.reason}]"
+            typer.echo(line)
     finally:
         reg.close()
 
 
 @paper_app.command("reset")
 def paper_reset(
-    version_id: Annotated[int, typer.Argument(help="Version id")],
+    deployment_id: Annotated[int, typer.Argument(help="Deployment id (see `paper status`)")],
     force: Annotated[bool, typer.Option(help="Even if its ledger holds a position")] = False,
     config: ConfigOpt = None,
 ) -> None:
@@ -832,15 +852,80 @@ def paper_reset(
         if killsw.runner_alive(reg):
             raise _fail("stop the paper runner first")
         store = PaperStore(reg)
-        st = store.load_strategy(version_id)
+        st = store.load_strategy(deployment_id)
         if st is None:
-            typer.echo(f"#{version_id} has no paper state")
+            typer.echo(f"#{deployment_id} has no paper state")
             return
         if Ledger.from_state(st.ledger).qty != 0 and not force:
             raise _fail("its ledger holds a position; close it (incubator kill) or pass --force")
         reg.append_paper(st.run_id, status="stopped")
-        store.delete_strategy(version_id)
-        typer.echo(f"#{version_id} paper state reset (run {st.run_id} kept as history)")
+        store.delete_strategy(deployment_id)
+        typer.echo(f"#{deployment_id} paper state reset (run {st.run_id} kept as history)")
+    finally:
+        reg.close()
+
+
+@paper_app.command("deploy")
+def paper_deploy(
+    version_id: Annotated[int, typer.Argument(help="Version id, in stage paper")],
+    symbol: Annotated[str, typer.Option("--symbol", "-s", help="Symbol to trade it on")],
+    config: ConfigOpt = None,
+) -> None:
+    """Trade a paper version on one more symbol (one active deployment per symbol)."""
+    from incubator.paper.store import PaperStore
+    from incubator.risk import kill as killsw
+
+    cfg = _setup(config)
+    reg = Registry(cfg.registry.path)
+    try:
+        if killsw.runner_alive(reg):
+            raise _fail("stop the paper runner first; it picks the deployment up when restarted")
+        v = reg.get_version(version_id)
+        if v is None:
+            raise _fail(f"no version #{version_id}")
+        if v.stage != "paper":
+            raise _fail(f"{v.label} is in stage {v.stage}; only versions in stage paper deploy")
+        try:
+            d = PaperStore(reg).create_deployment(v.id, symbol.upper())
+        except ValueError as e:
+            raise _fail(str(e)) from e
+        typer.echo(f"deployment #{d.id}: {v.label} on {d.symbol}")
+    finally:
+        reg.close()
+
+
+@paper_app.command("undeploy")
+def paper_undeploy(
+    deployment_id: Annotated[int, typer.Argument(help="Deployment id (see `paper status`)")],
+    force: Annotated[bool, typer.Option(help="Even if its ledger holds a position")] = False,
+    config: ConfigOpt = None,
+) -> None:
+    """Stop trading a version on a symbol. Its paper history is kept."""
+    from incubator.paper.ledger import Ledger
+    from incubator.paper.store import PaperStore
+    from incubator.risk import kill as killsw
+
+    cfg = _setup(config)
+    reg = Registry(cfg.registry.path)
+    try:
+        if killsw.runner_alive(reg):
+            raise _fail("stop the paper runner first")
+        store = PaperStore(reg)
+        d = store.get_deployment(deployment_id)
+        if d is None:
+            raise _fail(f"no deployment #{deployment_id}")
+        if not d.active:
+            typer.echo(f"deployment #{d.id} is already undeployed")
+            return
+        st = store.load_strategy(d.id)
+        if st and Ledger.from_state(st.ledger).qty != 0 and not force:
+            raise _fail("its ledger holds a position; close it (incubator kill) or pass --force")
+        store.deactivate_deployment(d.id, "undeployed by hand")
+        if st:
+            st.status, st.status_reason = "stopped", "undeployed"
+            store.save_strategy(st)
+            reg.append_paper(st.run_id, status="stopped")
+        typer.echo(f"deployment #{d.id} ({d.symbol}) undeployed")
     finally:
         reg.close()
 

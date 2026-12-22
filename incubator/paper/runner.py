@@ -1,5 +1,5 @@
-"""Paper-trading runner: runs every strategy version in stage `paper` against an
-exchange adapter (the Bybit demo account, or SimExchange for dry runs).
+"""Paper-trading runner: runs every active deployment (a strategy version in
+stage `paper` assigned to one symbol) against an exchange adapter (the Bybit demo account, or SimExchange for dry runs).
 
 Flow for each closed candle of a strategy's symbol and timeframe:
   1. sync fills from the exchange into the strategy's ledger;
@@ -10,9 +10,11 @@ Flow for each closed candle of a strategy's symbol and timeframe:
      never by sending again;
   5. mark equity, check the daily-loss and drawdown limits.
 
-Several strategies share one account; each has its own ledger and its own
-symbol (one paper strategy per symbol in v1, because Bybit one-way positions
-and their stop-losses are per symbol). Everything is persisted in the
+Several deployments share one account; each has its own ledger and its own
+symbol. One version may be deployed on several symbols, but a symbol has at most
+one active deployment, because Bybit one-way positions and their stop-losses are
+per symbol. Order link ids start with the deployment id, so two deployments of
+the same version never mix up their orders. Everything is persisted in the
 registry database, so a restart resumes where it stopped.
 
 Safety: startup refuses read-only keys, keys that can withdraw, and anything
@@ -66,7 +68,13 @@ from incubator.paper.exchange import (
     OrderRequest,
 )
 from incubator.paper.ledger import Ledger
-from incubator.paper.store import OPEN_STATUSES, PaperOrder, PaperStore, PaperStrategyState
+from incubator.paper.store import (
+    OPEN_STATUSES,
+    DeploymentInfo,
+    PaperOrder,
+    PaperStore,
+    PaperStrategyState,
+)
 from incubator.registry.repo import Registry, VersionInfo
 from incubator.risk import kill as killsw
 from incubator.risk.manager import RiskManager
@@ -87,12 +95,12 @@ class KillSwitchError(RuntimeError):
     pass
 
 
-def link_prefix(version_id: int) -> str:
-    return f"i{version_id}-"
+def link_prefix(deployment_id: int) -> str:
+    return f"i{deployment_id}-"
 
 
-def kill_prefix(version_id: int) -> str:
-    return f"k{version_id}-"
+def kill_prefix(deployment_id: int) -> str:
+    return f"k{deployment_id}-"
 
 
 def utc_day(ms: int) -> str:
@@ -101,6 +109,7 @@ def utc_day(ms: int) -> str:
 
 @dataclass
 class Slot:
+    deployment: DeploymentInfo
     version: VersionInfo
     strategy: AnyStrategy
     instrument: Instrument
@@ -116,12 +125,12 @@ class Slot:
     mismatches: int = 0
 
     @property
-    def vid(self) -> int:
-        return self.version.id
+    def did(self) -> int:
+        return self.deployment.id
 
     @property
     def symbol(self) -> str:
-        return self.version.symbol
+        return self.deployment.symbol
 
     @property
     def active(self) -> bool:
@@ -178,8 +187,8 @@ class PaperRunner:
         return out
 
     def _alert(self, level: str, msg: str, slot: Slot | None = None) -> None:
-        src = f"#{slot.vid} {slot.version.strategy}" if slot else "runner"
-        self.alerter.send(level, src, msg, slot.vid if slot else None)
+        src = f"#{slot.did} {slot.version.strategy} {slot.symbol}" if slot else "runner"
+        self.alerter.send(level, src, msg, slot.version.id if slot else None)
 
     def _save(self, slot: Slot) -> None:
         slot.state.ledger = slot.ledger.to_state()
@@ -205,34 +214,39 @@ class PaperRunner:
         if acct.can_withdraw:
             raise StartupError("the API key has withdrawal permission; create a key without it")
 
-        versions = self.registry.list_versions(stage="paper")
+        versions = {v.id: v for v in self.registry.list_versions(stage="paper")}
         if self.version_ids is not None:
-            versions = [v for v in versions if v.id in self.version_ids]
-        if not versions:
-            raise StartupError("no strategy version is in stage paper; promote one first")
+            versions = {i: v for i, v in versions.items() if i in self.version_ids}
+        deployments = [d for d in self.store.list_deployments() if d.version_id in versions]
+        if not deployments:
+            raise StartupError(
+                "no active deployment of a version in stage paper; promote one, "
+                "or add one with `incubator paper deploy`"
+            )
         taken: dict[str, int] = {}
-        for v in versions:
+        for d in deployments:
+            v = versions[d.version_id]
             try:
-                slot = await self._load_slot(v, taken)
+                slot = await self._load_slot(v, d, taken)
             except Exception as e:
-                self.alerter.send("error", f"#{v.id} {v.strategy}", f"not started: {e}", v.id)
+                self.alerter.send(
+                    "error", f"#{d.id} {v.strategy} {d.symbol}", f"not started: {e}", v.id
+                )
                 continue
-            if slot:
-                self.slots[v.id] = slot
-                taken[v.symbol] = v.id
+            self.slots[d.id] = slot
+            taken[d.symbol] = d.id
         if not self.slots:
-            raise StartupError("no paper strategy could be started; see the alerts")
+            raise StartupError("no paper deployment could be started; see the alerts")
         await self.reconcile()
         names = ", ".join(
-            f"#{s.vid} {s.version.strategy} {s.symbol} {s.tf.value}" for s in self.slots.values()
+            f"#{s.did} {s.version.strategy} {s.symbol} {s.tf.value}" for s in self.slots.values()
         )
         self._alert("info", f"runner started on {self.ex.name}: {names}")
 
-    async def _load_slot(self, v: VersionInfo, taken: dict[str, int]) -> Slot | None:
-        if v.symbol in taken:
-            raise StartupError(
-                f"{v.symbol} is already traded by version #{taken[v.symbol]}; one paper strategy per symbol"
-            )
+    async def _load_slot(self, v: VersionInfo, d: DeploymentInfo, taken: dict[str, int]) -> Slot:
+        sym = d.symbol
+        if sym in taken:  # the store allows one active deployment per symbol; belt and braces
+            raise StartupError(f"{sym} is already traded by deployment #{taken[sym]}")
         cls = get_strategy(v.strategy)
         if cls.version != v.version or cls.source_hash() != v.source_hash:
             raise StartupError(
@@ -240,14 +254,14 @@ class PaperRunner:
             )
         strategy = cls(v.params)
         tf = Timeframe.parse(v.timeframe)
-        inst = await self._ex(self.ex.get_instrument, v.symbol)
-        await self._ex(self.ex.set_leverage, v.symbol, self.cfg.paper.leverage)
+        inst = await self._ex(self.ex.get_instrument, sym)
+        await self._ex(self.ex.set_leverage, sym, self.cfg.paper.leverage)
 
-        state = self.store.load_strategy(v.id)
+        state = self.store.load_strategy(d.id)
         if state is None:
             capital = self.cfg.paper.capital_per_strategy
             ledger = Ledger(
-                symbol=v.symbol, capital=capital, qty_step=float(inst.qty_step), bar_ms=tf.ms
+                symbol=sym, capital=capital, qty_step=float(inst.qty_step), bar_ms=tf.ms
             )
             run_id = f"paper-{uuid.uuid4().hex[:8]}"
             now = self.now_ms()
@@ -259,7 +273,7 @@ class PaperRunner:
                     version=v.version,
                     source_hash=v.source_hash,
                     params=v.params,
-                    symbol=v.symbol,
+                    symbol=sym,
                     timeframe=tf,
                     start_ts=now,
                     end_ts=now,
@@ -280,9 +294,10 @@ class PaperRunner:
                 status="running",
             )
             state = PaperStrategyState(
+                deployment_id=d.id,
                 version_id=v.id,
                 run_id=run_id,
-                symbol=v.symbol,
+                symbol=sym,
                 timeframe=tf.value,
                 status="running",
                 capital=capital,
@@ -298,15 +313,15 @@ class PaperRunner:
             if prev != self.ex.name:
                 raise StartupError(
                     f"its paper state belongs to {prev!r}, not {self.ex.name!r}; "
-                    f"run `incubator paper reset {v.id}` to start it fresh"
+                    f"run `incubator paper reset {d.id}` to start it fresh"
                 )
             ledger = Ledger.from_state(state.ledger)
             if state.status in ("running", "stopped") and state.status_reason.startswith("runner"):
                 state.status, state.status_reason = "running", ""
             self.registry.append_paper(state.run_id, status="running")
-        history = await self._load_history(v.symbol, tf, strategy)
+        history = await self._load_history(sym, tf, strategy)
         slot = Slot(
-            v, strategy, inst, tf, state, ledger, RiskManager(self.cfg.risk, self.clock), history
+            d, v, strategy, inst, tf, state, ledger, RiskManager(self.cfg.risk, self.clock), history
         )
         ts, eq = self.registry.get_equity(state.run_id)
         slot.eq_ts, slot.eq, slot.pos = ts, eq, [0.0] * len(ts)
@@ -423,7 +438,7 @@ class PaperRunner:
                 except ExchangeError as e:
                     self._alert("warning", f"setting stops failed: {e}", slot)
             elif isinstance(it, OrderIntent):
-                await self._place(slot, it, f"{link_prefix(slot.vid)}{bar_ts // 1000}-{n}", price)
+                await self._place(slot, it, f"{link_prefix(slot.did)}{bar_ts // 1000}-{n}", price)
 
     async def _place(self, slot: Slot, it: OrderIntent, link_id: str, price: float) -> None:
         qty = self._round_qty(slot, it.qty)
@@ -432,7 +447,7 @@ class PaperRunner:
         inst = slot.instrument
         po = PaperOrder(
             link_id=link_id,
-            version_id=slot.vid,
+            deployment_id=slot.did,
             symbol=slot.symbol,
             side=it.side,
             type=it.type,
@@ -547,7 +562,7 @@ class PaperRunner:
     # ---------- fills ----------
 
     def _owns(self, slot: Slot, f: ExFill) -> bool:
-        if f.link_id.startswith((link_prefix(slot.vid), kill_prefix(slot.vid))):
+        if f.link_id.startswith((link_prefix(slot.did), kill_prefix(slot.did))):
             return True
         # exchange-created closes (stop-loss, take-profit, liquidation) and funding on our symbol
         return f.link_id == "" and (
@@ -578,7 +593,7 @@ class PaperRunner:
                 self.ex.get_fills, slot.symbol, max(0, slot.state.fill_cursor_ts - 60_000)
             )
         except ExchangeError as e:
-            log.warning("fill sync failed", extra={"version": slot.vid, "error": str(e)})
+            log.warning("fill sync failed", extra={"version": slot.did, "error": str(e)})
             return
         touched: set[str] = set()
         for f in fills:
@@ -597,7 +612,7 @@ class PaperRunner:
             self.store.book_fill(
                 {
                     "exec_id": f.exec_id,
-                    "version_id": slot.vid if ours else -1,
+                    "deployment_id": slot.did if ours else -1,
                     "link_id": f.link_id,
                     "symbol": f.symbol,
                     "side": f.side,
@@ -709,17 +724,25 @@ class PaperRunner:
             self._set_status(slot, "paused", breach.reason)
             self._alert("warning", f"paused: {breach.reason}", slot)
         else:
-            await self._flatten(slot, "drawdown limit")
-            self._set_status(slot, "stopped", breach.reason)
-            self.registry.set_stage(slot.vid, "retired", f"automatic: {breach.reason}")
-            self.registry.append_paper(slot.state.run_id, status="retired")
-            self._alert("critical", f"retired: {breach.reason}; position closed", slot)
+            await self._retire(slot.version.id, breach.reason)
         # account-wide drawdown across all paper strategies
         total = sum(s.ledger.equity(s.last_price()) for s in self.slots.values())
         peak = sum(s.state.peak_equity for s in self.slots.values())
         if peak > 0 and total <= peak * (1 - self.cfg.risk.account_max_drawdown):
             self._alert("critical", f"account drawdown {1 - total / peak:.1%}: kill switch")
             killsw.request_kill(self.registry, "account-wide drawdown limit", "runner")
+
+    async def _retire(self, version_id: int, reason: str) -> None:
+        """A version breached its drawdown limit on one symbol: close it on every
+        symbol it trades, deactivate its deployments and retire it."""
+        for s in [s for s in self.slots.values() if s.version.id == version_id]:
+            if s.state.status != "stopped":
+                await self._flatten(s, "drawdown limit")
+            self._set_status(s, "stopped", reason)
+            self.store.deactivate_deployment(s.did, f"retired: {reason}")
+            self.registry.append_paper(s.state.run_id, status="retired")
+            self._alert("critical", f"retired: {reason}; position closed", s)
+        self.registry.set_stage(version_id, "retired", f"automatic: {reason}")
 
     # ---------- reconciliation ----------
 
@@ -729,11 +752,11 @@ class PaperRunner:
                 try:
                     await self._reconcile(slot)
                 except ExchangeError as e:
-                    log.warning("reconcile failed", extra={"version": slot.vid, "error": str(e)})
+                    log.warning("reconcile failed", extra={"version": slot.did, "error": str(e)})
 
     async def _reconcile(self, slot: Slot) -> None:
         # 1. orders whose fate is unknown or still open
-        for po in self.store.orders(slot.vid, statuses=OPEN_STATUSES):
+        for po in self.store.orders(slot.did, statuses=OPEN_STATUSES):
             ex = await self._ex(self.ex.get_order, po.symbol, po.link_id)
             if ex is None:
                 if po.status == "submitting":
@@ -793,17 +816,17 @@ class PaperRunner:
 
     async def _flatten(self, slot: Slot, why: str) -> None:
         """Cancel the strategy's open orders and close its position on the exchange."""
-        for po in self.store.orders(slot.vid, statuses=OPEN_STATUSES):
+        for po in self.store.orders(slot.did, statuses=OPEN_STATUSES):
             await self._ex(self.ex.cancel_order, slot.symbol, po.link_id)
             po.status, po.reason = "cancelled", why
             self.store.save_order(po)
         for o in await self._ex(self.ex.open_orders, slot.symbol):
-            if o.link_id.startswith(link_prefix(slot.vid)):
+            if o.link_id.startswith(link_prefix(slot.did)):
                 await self._ex(self.ex.cancel_order, slot.symbol, o.link_id)
         slot.ledger.orders = []
         (pos,) = await self._ex(self.ex.get_positions, [slot.symbol])
         if abs(pos.qty) > EPS:
-            link = f"{kill_prefix(slot.vid)}{self.now_ms()}"
+            link = f"{kill_prefix(slot.did)}{self.now_ms()}"
             req = OrderRequest(
                 link_id=link,
                 symbol=slot.symbol,
@@ -815,7 +838,7 @@ class PaperRunner:
             self.store.save_order(
                 PaperOrder(
                     link_id=link,
-                    version_id=slot.vid,
+                    deployment_id=slot.did,
                     symbol=slot.symbol,
                     side=req.side,
                     type="market",
@@ -853,7 +876,7 @@ class PaperRunner:
                         break
                     except (ExchangeError, KillSwitchError) as e:
                         if attempt == 2:
-                            problems.append(f"#{slot.vid} {slot.symbol}: {e}")
+                            problems.append(f"#{slot.did} {slot.symbol}: {e}")
                         await asyncio.sleep(0.5)
                 self._set_status(slot, "stopped", f"kill switch: {reason}")
                 self.registry.append_paper(slot.state.run_id, status="stopped")
@@ -1013,16 +1036,16 @@ async def offline_kill(
     states = store.list_strategies()
     for st in states:
         try:
-            prefixes = (link_prefix(st.version_id), kill_prefix(st.version_id))
+            prefixes = (link_prefix(st.deployment_id), kill_prefix(st.deployment_id))
             for o in await asyncio.to_thread(exchange.open_orders, st.symbol):
                 if o.link_id.startswith(prefixes):
                     await asyncio.to_thread(exchange.cancel_order, st.symbol, o.link_id)
-            for po in store.orders(st.version_id, statuses=OPEN_STATUSES):
+            for po in store.orders(st.deployment_id, statuses=OPEN_STATUSES):
                 po.status, po.reason = "cancelled", f"kill switch: {reason}"
                 store.save_order(po)
             (pos,) = await asyncio.to_thread(exchange.get_positions, [st.symbol])
             if abs(pos.qty) > EPS:
-                link = f"{kill_prefix(st.version_id)}{int(time.time() * 1000)}"
+                link = f"{kill_prefix(st.deployment_id)}{int(time.time() * 1000)}"
                 req = OrderRequest(
                     link_id=link,
                     symbol=st.symbol,
@@ -1034,7 +1057,7 @@ async def offline_kill(
                 store.save_order(
                     PaperOrder(
                         link_id=link,
-                        version_id=st.version_id,
+                        deployment_id=st.deployment_id,
                         symbol=st.symbol,
                         side=req.side,
                         type="market",
@@ -1055,7 +1078,7 @@ async def offline_kill(
             st.status, st.status_reason = "stopped", f"kill switch: {reason}"
             store.save_strategy(st)
         except ExchangeError as e:
-            problems.append(f"#{st.version_id} {st.symbol}: {e}")
+            problems.append(f"#{st.deployment_id} {st.symbol}: {e}")
     secs = time.perf_counter() - t0
     result = {
         "ts": int(time.time() * 1000),

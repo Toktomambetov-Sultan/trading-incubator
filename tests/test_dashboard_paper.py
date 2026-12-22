@@ -19,7 +19,7 @@ def _client(env: dict[str, Any]) -> TestClient:
 
 def test_status_shows_runner_strategies_and_orders(env: dict[str, Any]) -> None:
     reg, ex = env["reg"], env["ex"]
-    v = paper_version(reg, "BTCUSDT", hold=50)
+    v, d = paper_version(reg, "BTCUSDT", hold=50)
     r = make_runner(env)
 
     async def go() -> None:
@@ -33,7 +33,8 @@ def test_status_shows_runner_strategies_and_orders(env: dict[str, Any]) -> None:
     s = c.get("/api/paper/status").json()
     assert s["runner"] is not None and s["kill_pending"] is None
     (st,) = s["strategies"]
-    assert st["version_id"] == v.id and st["strategy"] == "probe"
+    assert st["deployment_id"] == d.id and st["version_id"] == v.id
+    assert st["strategy"] == "probe" and st["symbol"] == "BTCUSDT"
     assert st["position"]["qty"] > 0 and st["position"]["stop_loss"]
     assert st["recent_orders"] and st["recent_fills"]
     assert [p["id"] for p in s["paper_stage"]] == [v.id]

@@ -14,6 +14,8 @@ SMALL = {
     "ma_cross": {"fast": 5, "slow": 20},
     "rsi_reversion": {},
     "donchian_breakout": {"entry": 20, "exit": 10},
+    "day_breakout": {"trend_ema": 50, "range_hours": 4},
+    "trend_pullback": {"fast_ema": 10, "slow_ema": 50},
 }
 
 

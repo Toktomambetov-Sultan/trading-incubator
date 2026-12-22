@@ -35,6 +35,7 @@ from incubator.registry.db import (
     WalkForwardRow,
     make_engine,
 )
+from incubator.registry.db import RegistrySchemaError as RegistrySchemaError  # re-export
 
 Stage = Literal["backtest", "validation", "paper", "live", "retired"]
 STAGES: tuple[Stage, ...] = ("backtest", "validation", "paper", "live", "retired")

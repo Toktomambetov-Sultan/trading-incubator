@@ -21,7 +21,7 @@ from incubator.paper.exchange import ExchangeError
 from incubator.paper.ledger import Ledger
 from incubator.paper.runner import PaperRunner, StartupError, offline_kill
 from incubator.paper.sim_exchange import SimExchange
-from incubator.paper.store import PaperStore
+from incubator.paper.store import DeploymentInfo, PaperStore
 from incubator.registry.repo import Registry, VersionInfo
 from incubator.risk import kill as killsw
 from incubator.risk.manager import RiskManager
@@ -113,7 +113,10 @@ def env(tmp_path: Path) -> dict[str, Any]:
     return {"cfg": cfg, "reg": reg, "ex": ex, "clock": Clock(now)}
 
 
-def paper_version(reg: Registry, symbol: str = "BTCUSDT", **params: Any) -> VersionInfo:
+def paper_version(
+    reg: Registry, symbol: str = "BTCUSDT", **params: Any
+) -> tuple[VersionInfo, DeploymentInfo]:
+    """A probe version in stage paper, deployed on `symbol`."""
     p = Probe(params).params.model_dump()
     v = reg.get_or_create_version(
         strategy="probe",
@@ -123,7 +126,8 @@ def paper_version(reg: Registry, symbol: str = "BTCUSDT", **params: Any) -> Vers
         symbol=symbol,
         timeframe="1h",
     )
-    return reg.set_stage(v.id, "paper", "test")
+    v = reg.set_stage(v.id, "paper", "test")
+    return v, PaperStore(reg).create_deployment(v.id, symbol)
 
 
 def make_runner(env: dict[str, Any], ex: SimExchange | None = None) -> PaperRunner:
@@ -171,16 +175,62 @@ def test_startup_refuses_unsafe_keys(env: dict[str, Any], attr: str, msg: str) -
         run(make_runner(env).start())
 
 
-def test_startup_needs_paper_versions_and_one_per_symbol(env: dict[str, Any]) -> None:
-    with pytest.raises(StartupError, match="stage paper"):
+def test_startup_needs_paper_deployments(env: dict[str, Any]) -> None:
+    with pytest.raises(StartupError, match="paper deploy"):
         run(make_runner(env).start())
-    paper_version(env["reg"], qty=0.1)
-    paper_version(env["reg"], qty=0.2)  # same symbol
+    v, _d = paper_version(env["reg"], qty=0.1)
+    env["reg"].set_stage(v.id, "retired", "test")  # its deployment no longer runs
+    with pytest.raises(StartupError, match="paper deploy"):
+        run(make_runner(env).start())
+
+
+def test_one_version_on_two_symbols_runs_two_slots_with_distinct_link_ids(
+    env: dict[str, Any],
+) -> None:
+    reg, ex = env["reg"], env["ex"]
+    v, d1 = paper_version(reg, "BTCUSDT", hold=50)
+    d2 = PaperStore(reg).create_deployment(v.id, "ETHUSDT")
     r = make_runner(env)
-    run(r.start())
-    assert len(r.slots) == 1
-    alerts = [a.message for a in env["reg"].list_alerts()]
-    assert any("one paper strategy per symbol" in a for a in alerts)
+
+    async def go() -> None:
+        await r.start()
+        await feed(r, ex, N_HIST, symbol="BTCUSDT")
+        await feed(r, ex, N_HIST, symbol="ETHUSDT")
+
+    run(go())
+    assert set(r.slots) == {d1.id, d2.id}
+    assert r.slots[d1.id].symbol == "BTCUSDT" and r.slots[d2.id].symbol == "ETHUSDT"
+    assert ex.positions["BTCUSDT"].qty > 0 and ex.positions["ETHUSDT"].qty > 0
+    store = PaperStore(reg)
+    for d in (d1, d2):
+        orders = store.orders(d.id)
+        assert orders and all(o.link_id.startswith(f"i{d.id}-") for o in orders)
+        assert store.fills(d.id) and r.slots[d.id].ledger.qty > 0
+    runs = {store.load_strategy(d.id).run_id for d in (d1, d2)}  # type: ignore[union-attr]
+    assert len(runs) == 2
+
+
+def test_retire_stops_all_deployments_of_the_version(env: dict[str, Any]) -> None:
+    reg, ex = env["reg"], env["ex"]
+    env["cfg"].risk.max_drawdown = 0.001  # 1 USDT on 1000
+    env["cfg"].risk.account_max_drawdown = 0.5
+    v, d1 = paper_version(reg, "BTCUSDT", qty=1.0, stop_pct=0.4, hold=50)
+    d2 = PaperStore(reg).create_deployment(v.id, "ETHUSDT")
+    r = make_runner(env)
+
+    async def go() -> None:
+        await r.start()
+        await feed(r, ex, N_HIST, 100.0, symbol="ETHUSDT")  # long 1 ETH, which is fine
+        await feed(r, ex, N_HIST, 100.0, symbol="BTCUSDT")  # long 1 BTC @ 100
+        await feed(r, ex, N_HIST + 1, 98.0, symbol="BTCUSDT")  # -2 USDT on BTC: retire
+
+    run(go())
+    assert reg.get_version(v.id).stage == "retired"  # type: ignore[union-attr]
+    for d in (d1, d2):
+        assert r.slots[d.id].state.status == "stopped"
+        got = PaperStore(reg).get_deployment(d.id)
+        assert got is not None and not got.active
+    assert ex.positions["BTCUSDT"].qty == 0 and ex.positions["ETHUSDT"].qty == 0
 
 
 # ---------- the order flow ----------
@@ -188,24 +238,24 @@ def test_startup_needs_paper_versions_and_one_per_symbol(env: dict[str, Any]) ->
 
 def test_bar_to_order_to_fill_to_trade(env: dict[str, Any]) -> None:
     reg, ex = env["reg"], env["ex"]
-    v = paper_version(reg, hold=1)
+    _v, d = paper_version(reg, hold=1)
     r = make_runner(env)
 
     async def go() -> None:
         await r.start()
         await feed(r, ex, N_HIST, 100.0)  # flat -> buy 0.1 with a 5% stop
-        slot = r.slots[v.id]
+        slot = r.slots[d.id]
         assert slot.ledger.qty == pytest.approx(0.1)
         assert ex.positions["BTCUSDT"].sl == pytest.approx(95.0)
         await feed(r, ex, N_HIST + 1, 102.0)  # long -> exit
         assert slot.ledger.qty == 0
 
     run(go())
-    st = PaperStore(reg).load_strategy(v.id)
+    st = PaperStore(reg).load_strategy(d.id)
     assert st is not None and st.status == "running"
-    orders = PaperStore(reg).orders(v.id)
+    orders = PaperStore(reg).orders(d.id)
     assert [o.status for o in orders] == ["filled", "filled"]
-    assert all(o.link_id.startswith(f"i{v.id}-") for o in orders)
+    assert all(o.link_id.startswith(f"i{d.id}-") for o in orders)
     trades = reg.get_trades(st.run_id)
     assert len(trades) == 1 and trades[0].exit_reason == "order"
     assert trades[0].gross_pnl == pytest.approx(0.1 * 2.0)
@@ -217,7 +267,7 @@ def test_bar_to_order_to_fill_to_trade(env: dict[str, Any]) -> None:
 
 def test_risk_rejects_orders_without_stop_or_too_big(env: dict[str, Any]) -> None:
     reg, ex = env["reg"], env["ex"]
-    v = paper_version(reg, stop_pct=0.0)
+    _v, d = paper_version(reg, stop_pct=0.0)
     r = make_runner(env)
 
     async def go() -> None:
@@ -226,7 +276,7 @@ def test_risk_rejects_orders_without_stop_or_too_big(env: dict[str, Any]) -> Non
 
     run(go())
     assert "place_order" not in ex.calls
-    (o,) = PaperStore(reg).orders(v.id)
+    (o,) = PaperStore(reg).orders(d.id)
     assert o.status == "rejected" and "stop-loss" in o.reason
 
     led = Ledger(symbol="BTCUSDT", capital=1000, qty_step=0.001, bar_ms=H)
@@ -249,7 +299,7 @@ def test_risk_rejects_orders_without_stop_or_too_big(env: dict[str, Any]) -> Non
 
 def test_lost_response_is_looked_up_not_resent(env: dict[str, Any]) -> None:
     reg, ex = env["reg"], env["ex"]
-    v = paper_version(reg)
+    _v, d = paper_version(reg)
     r = make_runner(env)
 
     async def go() -> None:
@@ -257,19 +307,19 @@ def test_lost_response_is_looked_up_not_resent(env: dict[str, Any]) -> None:
         ex.lose_next_response = True  # placed, but the reply is lost
         await feed(r, ex, N_HIST)
         # the same bar again (WS + REST, or a restart): no second order
-        r.slots[v.id].state.last_bar_ts = 0
+        r.slots[d.id].state.last_bar_ts = 0
         await feed(r, ex, N_HIST)
 
     run(go())
     assert ex.calls.count("place_order") == 1
-    (o,) = PaperStore(reg).orders(v.id)
+    (o,) = PaperStore(reg).orders(d.id)
     assert o.status == "filled"
-    assert r.slots[v.id].ledger.qty == pytest.approx(0.1)
+    assert r.slots[d.id].ledger.qty == pytest.approx(0.1)
 
 
 def test_order_that_never_landed_is_marked_failed(env: dict[str, Any]) -> None:
     reg, ex = env["reg"], env["ex"]
-    v = paper_version(reg)
+    _v, d = paper_version(reg)
     r = make_runner(env)
 
     async def go() -> None:
@@ -278,14 +328,14 @@ def test_order_that_never_landed_is_marked_failed(env: dict[str, Any]) -> None:
         await feed(r, ex, N_HIST)
 
     run(go())
-    (o,) = PaperStore(reg).orders(v.id)
+    (o,) = PaperStore(reg).orders(d.id)
     assert o.status == "failed" and ex.calls.count("place_order") == 1
-    assert r.slots[v.id].ledger.qty == 0 and ex.positions["BTCUSDT"].qty == 0
+    assert r.slots[d.id].ledger.qty == 0 and ex.positions["BTCUSDT"].qty == 0
 
 
 def test_duplicate_link_id_means_already_placed(env: dict[str, Any]) -> None:
     reg, ex = env["reg"], env["ex"]
-    v = paper_version(reg)
+    _v, d = paper_version(reg)
     r = make_runner(env)
 
     async def go() -> None:
@@ -298,13 +348,13 @@ def test_duplicate_link_id_means_already_placed(env: dict[str, Any]) -> None:
 
         with reg.session() as s:
             s.execute(delete(PaperOrderRow))
-        r.slots[v.id].state.last_bar_ts = 0
+        r.slots[d.id].state.last_bar_ts = 0
         await feed(r, ex, N_HIST)
 
     run(go())
     assert ex.calls.count("place_order") == 2  # the second attempt hit the unique link id
     assert len(ex.orders) == 1 and ex.positions["BTCUSDT"].qty == pytest.approx(0.1)
-    (o,) = PaperStore(reg).orders(v.id)
+    (o,) = PaperStore(reg).orders(d.id)
     assert o.status == "filled"
 
 
@@ -313,7 +363,7 @@ def test_duplicate_link_id_means_already_placed(env: dict[str, Any]) -> None:
 
 def test_exchange_stop_loss_is_attributed_to_the_strategy(env: dict[str, Any]) -> None:
     reg, ex = env["reg"], env["ex"]
-    v = paper_version(reg, hold=50)
+    _v, d = paper_version(reg, hold=50)
     r = make_runner(env)
 
     async def go() -> None:
@@ -323,7 +373,7 @@ def test_exchange_stop_loss_is_attributed_to_the_strategy(env: dict[str, Any]) -
         await r.sync_fills()
 
     run(go())
-    slot = r.slots[v.id]
+    slot = r.slots[d.id]
     assert slot.ledger.qty == 0
     (t,) = slot.trades
     assert t.exit_reason == "stop_loss" and t.exit_price == pytest.approx(95.0)
@@ -334,7 +384,7 @@ def test_exchange_stop_loss_is_attributed_to_the_strategy(env: dict[str, Any]) -
 
 def test_mismatch_stops_strategy_then_kills(env: dict[str, Any]) -> None:
     reg, ex = env["reg"], env["ex"]
-    v = paper_version(reg, hold=50)
+    _v, d = paper_version(reg, hold=50)
     r = make_runner(env)
 
     async def go() -> None:
@@ -342,7 +392,7 @@ def test_mismatch_stops_strategy_then_kills(env: dict[str, Any]) -> None:
         await feed(r, ex, N_HIST)
         ex.positions["BTCUSDT"].qty += 0.5  # someone traded the symbol by hand
         await r.reconcile()
-        assert r.slots[v.id].state.status == "stopped"
+        assert r.slots[d.id].state.status == "stopped"
         assert killsw.kill_requested(reg) is None
         await r.reconcile()  # still wrong
         assert killsw.kill_requested(reg) is not None
@@ -353,7 +403,7 @@ def test_mismatch_stops_strategy_then_kills(env: dict[str, Any]) -> None:
 
 def test_position_without_stop_gets_it_restored(env: dict[str, Any]) -> None:
     reg, ex = env["reg"], env["ex"]
-    v = paper_version(reg, hold=50)
+    _v, d = paper_version(reg, hold=50)
     r = make_runner(env)
 
     async def go() -> None:
@@ -364,7 +414,7 @@ def test_position_without_stop_gets_it_restored(env: dict[str, Any]) -> None:
 
     run(go())
     assert ex.positions["BTCUSDT"].sl == pytest.approx(95.0)
-    assert r.slots[v.id].state.status == "running"
+    assert r.slots[d.id].state.status == "running"
 
 
 # ---------- kill switch ----------
@@ -372,9 +422,9 @@ def test_position_without_stop_gets_it_restored(env: dict[str, Any]) -> None:
 
 def test_kill_flattens_everything(env: dict[str, Any]) -> None:
     reg, ex = env["reg"], env["ex"]
-    v1 = paper_version(reg, "BTCUSDT", hold=50)
-    v2 = paper_version(reg, "ETHUSDT", hold=51)
-    assert v1.id != v2.id
+    _v1, d1 = paper_version(reg, "BTCUSDT", hold=50)
+    _v2, d2 = paper_version(reg, "ETHUSDT", hold=51)
+    assert d1.id != d2.id
     r = make_runner(env)
 
     async def go() -> dict[str, Any]:
@@ -385,9 +435,9 @@ def test_kill_flattens_everything(env: dict[str, Any]) -> None:
 
         # a resting limit order too
         await r._place(
-            r.slots[v1.id],
+            r.slots[d1.id],
             OrderIntent(side="buy", qty=0.1, type="limit", price=90, stop_loss=80),
-            f"i{v1.id}-x-0",
+            f"i{d1.id}-x-0",
             100.0,
         )
         killsw.request_kill(reg, "test", "test")
@@ -398,8 +448,8 @@ def test_kill_flattens_everything(env: dict[str, Any]) -> None:
     assert res["ok"] and res["seconds"] < 10
     assert ex.positions["BTCUSDT"].qty == 0 and ex.positions["ETHUSDT"].qty == 0
     assert not [o for o in ex.orders.values() if o.status == "open"]
-    for vid in (v1.id, v2.id):
-        st = PaperStore(reg).load_strategy(vid)
+    for did in (d1.id, d2.id):
+        st = PaperStore(reg).load_strategy(did)
         assert st is not None and st.status == "stopped"
         assert Ledger.from_state(st.ledger).qty == 0
     assert killsw.kill_requested(reg) is None
@@ -424,7 +474,7 @@ def test_offline_kill(env: dict[str, Any]) -> None:
 
 def test_restart_mid_trade_leaves_no_orphans(env: dict[str, Any]) -> None:
     reg, ex = env["reg"], env["ex"]
-    v = paper_version(reg, hold=50)
+    _v, d = paper_version(reg, hold=50)
     r1 = make_runner(env)
 
     async def first() -> None:
@@ -438,8 +488,8 @@ def test_restart_mid_trade_leaves_no_orphans(env: dict[str, Any]) -> None:
 
     PaperStore(reg).save_order(
         PaperOrder(
-            link_id=f"i{v.id}-999-0",
-            version_id=v.id,
+            link_id=f"i{d.id}-999-0",
+            deployment_id=d.id,
             symbol="BTCUSDT",
             side="buy",
             type="market",
@@ -450,18 +500,18 @@ def test_restart_mid_trade_leaves_no_orphans(env: dict[str, Any]) -> None:
     env["clock"].ms = T0 + (N_HIST + 2) * H + 2000
     r2 = make_runner(env)
     run(r2.start())
-    slot = r2.slots[v.id]
+    slot = r2.slots[d.id]
     assert slot.ledger.qty == 0 == ex.positions["BTCUSDT"].qty
     assert [t.exit_reason for t in slot.trades] == ["stop_loss"]
-    statuses = {o.link_id: o.status for o in PaperStore(reg).orders(v.id)}
-    assert statuses[f"i{v.id}-999-0"] == "failed"
+    statuses = {o.link_id: o.status for o in PaperStore(reg).orders(d.id)}
+    assert statuses[f"i{d.id}-999-0"] == "failed"
     assert not [o for o in ex.orders.values() if o.status == "open"]
     assert slot.state.status == "running"
 
 
 def test_state_from_another_exchange_is_refused(env: dict[str, Any]) -> None:
     reg, ex = env["reg"], env["ex"]
-    v = paper_version(reg)
+    v, _d = paper_version(reg)
     run(make_runner(env).start())
     other = SimExchange(instruments=ex.instruments, candles=ex.candles, name="other")
     other.set_price("BTCUSDT", 100.0)
@@ -478,7 +528,7 @@ def test_drawdown_limit_retires_the_strategy(env: dict[str, Any]) -> None:
     reg, ex = env["reg"], env["ex"]
     env["cfg"].risk.max_drawdown = 0.001  # 1 USDT on 1000
     env["cfg"].risk.account_max_drawdown = 0.5
-    v = paper_version(reg, qty=1.0, stop_pct=0.4, hold=50)
+    v, d = paper_version(reg, qty=1.0, stop_pct=0.4, hold=50)
     r = make_runner(env)
 
     async def go() -> None:
@@ -489,7 +539,7 @@ def test_drawdown_limit_retires_the_strategy(env: dict[str, Any]) -> None:
     run(go())
     assert reg.get_version(v.id).stage == "retired"  # type: ignore[union-attr]
     assert ex.positions["BTCUSDT"].qty == 0
-    assert r.slots[v.id].state.status == "stopped"
+    assert r.slots[d.id].state.status == "stopped"
 
 
 def test_daily_loss_pauses_until_next_day() -> None:
@@ -508,7 +558,7 @@ def test_run_loop_trades_on_streamed_bars_and_stops_on_kill(env: dict[str, Any])
     reg, ex = env["reg"], env["ex"]
     env["cfg"].paper.control_poll_seconds = 0.05
     env["cfg"].paper.fill_poll_seconds = 0.1
-    v = paper_version(reg, hold=50)
+    _v, d = paper_version(reg, hold=50)
     r = make_runner(env)
 
     async def go() -> str:
@@ -520,7 +570,7 @@ def test_run_loop_trades_on_streamed_bars_and_stops_on_kill(env: dict[str, Any])
         env["clock"].ms = T0 + (N_HIST + 1) * H + 1000
         ex.emit_bar("BTCUSDT", Timeframe.H1, bar(N_HIST))  # as the WS thread would
         for _ in range(100):
-            if r.slots[v.id].ledger.qty:
+            if r.slots[d.id].ledger.qty:
                 break
             await asyncio.sleep(0.02)
         assert killsw.runner_alive(reg) is not None

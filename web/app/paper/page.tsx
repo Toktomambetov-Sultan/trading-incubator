@@ -10,6 +10,7 @@ import { fmtMoney, fmtParams, fmtPrice, fmtTs, sign } from "@/lib/format";
 type Order = { link_id: string; side: string; type: string; qty: number; price: number | null; stop_loss: number | null; take_profit: number | null; status: string; reason: string; created_ts: number; reduce_only: boolean };
 type FillRow = { exec_id: string; link_id: string; side: string; qty: number; price: number; fee: number; exec_type: string; reason: string; ts: number };
 type Strat = {
+  deployment_id: number;
   version_id: number;
   strategy: string;
   version: string;
@@ -119,9 +120,11 @@ function StrategyCard({ st }: { st: Strat }) {
     <section className="card stack">
       <div className="row">
         <h2 style={{ margin: 0 }}>
+          deployment #{st.deployment_id} ·{" "}
           <VersionLink id={st.version_id}>
-            #{st.version_id} {st.strategy} v{st.version}
-          </VersionLink>
+            version #{st.version_id} {st.strategy} v{st.version}
+          </VersionLink>{" "}
+          · {st.symbol}
         </h2>
         <StageBadge stage={st.stage} />
         <span className={`badge`}>
@@ -253,7 +256,7 @@ export default function PaperPage() {
           </div>
           <KillPanel s={data} />
           {data.strategies.map((st) => (
-            <StrategyCard key={st.version_id} st={st} />
+            <StrategyCard key={st.deployment_id} st={st} />
           ))}
           {!data.strategies.length && (
             <div className="card">

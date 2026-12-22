@@ -6,7 +6,7 @@ from __future__ import annotations
 
 import time
 from collections.abc import Callable, Mapping, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import Any
 
 import numpy as np
@@ -50,6 +50,7 @@ from incubator.evaluation.sweep import (
     run_sweep,
 )
 from incubator.evaluation.walkforward import walk_forward
+from incubator.paper.store import PaperStore
 from incubator.registry.repo import (
     GateResult,
     Registry,
@@ -70,6 +71,8 @@ class PromoteOutcome:
     version: VersionInfo
     gate: GateResult
     promoted: bool
+    deployed: list[str] = field(default_factory=list)  # symbols newly deployed in paper
+    skipped: dict[str, str] = field(default_factory=dict)  # symbol -> why it was not
 
 
 class Evaluator:
@@ -428,7 +431,24 @@ class Evaluator:
             return PromoteOutcome(v, result, False)
         to = gates.NEXT_STAGE[v.stage]
         v = self.registry.set_stage(v.id, to, f"{result.gate} passed")  # type: ignore[arg-type]
-        return PromoteOutcome(v, result, True)
+        out = PromoteOutcome(v, result, True)
+        if to == "paper":
+            self._deploy(v, out)
+        return out
+
+    def _deploy(self, v: VersionInfo, out: PromoteOutcome) -> None:
+        """Deploy a version that reached paper on its own symbol and on every other
+        symbol its robustness report passed, skipping symbols already traded."""
+        report = self.registry.latest_robustness(v.id) or {}
+        symbols = [v.symbol] + [s for s in report.get("passing_symbols", []) if s != v.symbol]
+        store = PaperStore(self.registry)
+        for sym in symbols:
+            try:
+                store.create_deployment(v.id, sym)
+            except ValueError as e:
+                out.skipped[sym] = str(e)
+            else:
+                out.deployed.append(sym)
 
     def retire(self, version_id: int, reason: str) -> VersionInfo:
         v = self.registry.get_version(version_id)

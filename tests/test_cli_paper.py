@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import json
 import threading
 import time
 from pathlib import Path
@@ -30,8 +31,9 @@ def _config(env: dict[str, Any], tmp_path: Path) -> Path:
     return p
 
 
-def _open_trade(env: dict[str, Any]) -> int:
-    v = paper_version(env["reg"], "BTCUSDT", hold=50)
+def _open_trade(env: dict[str, Any]) -> tuple[int, int]:
+    """A probe version deployed on BTCUSDT holding a long; returns (version, deployment)."""
+    v, d = paper_version(env["reg"], "BTCUSDT", hold=50)
     r = make_runner(env)
 
     async def go() -> None:
@@ -41,7 +43,7 @@ def _open_trade(env: dict[str, Any]) -> int:
 
     run(go())
     assert env["ex"].positions["BTCUSDT"].qty > 0
-    return v.id
+    return v.id, d.id
 
 
 def test_status_reset_and_offline_kill(
@@ -49,13 +51,13 @@ def test_status_reset_and_offline_kill(
 ) -> None:
     cfg = _config(env, tmp_path)
     monkeypatch.setattr(cli, "exchange_factory", lambda simulate: env["ex"])
-    vid = _open_trade(env)
+    vid, did = _open_trade(env)
 
     out = cli_runner.invoke(cli.app, ["paper", "status", "--config", str(cfg)])
     assert out.exit_code == 0, out.output
-    assert "not running" in out.output and f"#{vid} probe" in out.output
+    assert "not running" in out.output and f"#{did} probe v1 (#{vid}) BTCUSDT" in out.output
 
-    out = cli_runner.invoke(cli.app, ["paper", "reset", str(vid), "--config", str(cfg)])
+    out = cli_runner.invoke(cli.app, ["paper", "reset", str(did), "--config", str(cfg)])
     assert out.exit_code == 1 and "holds a position" in out.output
 
     out = cli_runner.invoke(cli.app, ["kill", "--config", str(cfg)])
@@ -65,15 +67,15 @@ def test_status_reset_and_offline_kill(
     # the ledger catches up from the kill execution when the runner next starts
     r = make_runner(env)
     run(r.start())
-    st = PaperStore(env["reg"]).load_strategy(vid)
+    st = PaperStore(env["reg"]).load_strategy(did)
     assert st is not None and Ledger.from_state(st.ledger).qty == 0
     # a kill is sticky: the strategy stays stopped (no mismatch) until `paper reset`
     assert st.status == "stopped" and st.status_reason.startswith("kill switch"), st
-    assert not r.slots[vid].active
+    assert not r.slots[did].active
 
-    out = cli_runner.invoke(cli.app, ["paper", "reset", str(vid), "--config", str(cfg)])
+    out = cli_runner.invoke(cli.app, ["paper", "reset", str(did), "--config", str(cfg)])
     assert out.exit_code == 0 and "reset" in out.output
-    assert PaperStore(env["reg"]).load_strategy(vid) is None
+    assert PaperStore(env["reg"]).load_strategy(did) is None
 
 
 def test_start_carries_out_a_pending_kill(
@@ -141,3 +143,40 @@ def test_kill_command_stops_a_running_runner(
     assert "kill" in result["reason"]
     assert env["ex"].positions["BTCUSDT"].qty == 0
     assert not [o for o in env["ex"].orders.values() if o.status == "open"]
+
+
+def test_deploy_undeploy_cli(env: dict[str, Any], tmp_path: Path, monkeypatch: Any) -> None:
+    cfg = _config(env, tmp_path)
+    vid, did = _open_trade(env)
+    store = PaperStore(env["reg"])
+
+    def paper(*args: str) -> Any:
+        return cli_runner.invoke(cli.app, ["paper", *args, "--config", str(cfg)])
+
+    out = paper("deploy", str(vid), "--symbol", "BTCUSDT")
+    assert out.exit_code == 1 and "already traded" in out.output
+    out = paper("deploy", str(vid), "--symbol", "ETHUSDT")
+    assert out.exit_code == 0, out.output
+    eth = [d for d in store.list_deployments() if d.symbol == "ETHUSDT"]
+    assert len(eth) == 1 and eth[0].version_id == vid and f"#{eth[0].id}" in out.output
+
+    out = paper("undeploy", str(did))
+    assert out.exit_code == 1 and "holds a position" in out.output
+    out = paper("undeploy", str(eth[0].id))
+    assert out.exit_code == 0, out.output
+    assert not store.get_deployment(eth[0].id).active  # type: ignore[union-attr]
+    out = paper("undeploy", str(did), "--force")
+    assert out.exit_code == 0, out.output
+    assert store.list_deployments() == []
+
+    # a version that is not in stage paper cannot be deployed
+    env["reg"].set_stage(vid, "retired", "test")
+    out = paper("deploy", str(vid), "--symbol", "ETHUSDT")
+    assert out.exit_code == 1 and "stage paper" in out.output
+
+    # refused while the runner runs
+    env["reg"].set_flag(killsw.HEARTBEAT, json.dumps({"exchange": "sim"}))
+    out = paper("deploy", str(vid), "--symbol", "ETHUSDT")
+    assert out.exit_code == 1 and "stop the paper runner" in out.output
+    out = paper("undeploy", str(did))
+    assert out.exit_code == 1 and "stop the paper runner" in out.output

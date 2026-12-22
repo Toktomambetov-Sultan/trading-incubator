@@ -37,6 +37,7 @@ def paper_status(registry: Registry) -> dict[str, Any]:
         ts, eq = registry.get_equity(st.run_id)
         out.append(
             {
+                "deployment_id": st.deployment_id,
                 "version_id": st.version_id,
                 "strategy": v.strategy if v else "?",
                 "version": v.version if v else "?",
@@ -65,10 +66,10 @@ def paper_status(registry: Registry) -> dict[str, Any]:
                 "last_bar_ts": st.last_bar_ts,
                 "last_signals": st.last_signals,
                 "open_orders": [
-                    o.model_dump() for o in store.orders(st.version_id, statuses=OPEN_STATUSES)
+                    o.model_dump() for o in store.orders(st.deployment_id, statuses=OPEN_STATUSES)
                 ],
-                "recent_orders": [o.model_dump() for o in store.orders(st.version_id, limit=10)],
-                "recent_fills": store.fills(st.version_id, limit=10),
+                "recent_orders": [o.model_dump() for o in store.orders(st.deployment_id, limit=10)],
+                "recent_fills": store.fills(st.deployment_id, limit=10),
             }
         )
     return {
@@ -77,6 +78,7 @@ def paper_status(registry: Registry) -> dict[str, Any]:
         "last_kill": json.loads(done[0]) if done else None,
         "strategies": out,
         "paper_stage": [v.model_dump() for v in registry.list_versions(stage="paper")],
+        "deployments": [d.model_dump() for d in store.list_deployments()],
     }
 
 
