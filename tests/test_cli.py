@@ -50,3 +50,43 @@ def test_unknown_symbol_exits_nonzero(market: tuple[FakeMarket, Path]) -> None:
     _, cfg = market
     r = CliRunner().invoke(cli.app, ["data", "fetch", "-s", "NOPE", "--tf", "1h", "-c", str(cfg)])
     assert r.exit_code == 1
+
+
+def test_backtest_command(market: tuple[FakeMarket, Path], tmp_path: Path) -> None:
+    _, cfg = market
+    runner = CliRunner()
+    assert (
+        runner.invoke(
+            cli.app, ["data", "fetch", "-s", "BTCUSDT", "-t", "1h", "-c", str(cfg)]
+        ).exit_code
+        == 0
+    )
+    out = tmp_path / "r.json"
+    r = runner.invoke(
+        cli.app,
+        [
+            "backtest",
+            "ma_cross",
+            "-s",
+            "BTCUSDT",
+            "-t",
+            "1h",
+            "-p",
+            "fast=5",
+            "-p",
+            "slow=20",
+            "--out",
+            str(out),
+            "-c",
+            str(cfg),
+        ],
+    )
+    assert r.exit_code == 0, r.output
+    assert "total_return" in r.output and "sharpe" in r.output
+    assert '"strategy": "ma_cross"' in out.read_text()
+
+    r = runner.invoke(cli.app, ["backtest", "ma_cross", "-p", "fast=1", "-c", str(cfg)])
+    assert r.exit_code == 1 and "fast" in r.output
+    r = runner.invoke(cli.app, ["backtest", "nope", "-c", str(cfg)])
+    assert r.exit_code == 1 and "unknown strategy" in r.output
+    assert "ma_cross" in runner.invoke(cli.app, ["strategies"]).output

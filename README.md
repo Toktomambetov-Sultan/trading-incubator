@@ -13,8 +13,8 @@ Live trading is disabled in v1. The app refuses to load with
 | Milestone | State |
 |---|---|
 | 1. Foundation and data | done |
-| 2. Strategy SDK and backtester | next |
-| 3. Evaluation and registry | |
+| 2. Strategy SDK and backtester | done |
+| 3. Evaluation and registry | next |
 | 4. Dashboard | |
 | 5. Paper trading on Bybit demo | |
 | 6. Hardening | |
@@ -75,6 +75,131 @@ To use other settings, copy `config/default.yaml` and pass `--config path.yaml`.
 Logs are JSON lines in `logs/<process>.log`, rotated daily. Any field whose
 name looks like a key, secret or token is masked.
 
+## Backtesting
+
+```sh
+uv run incubator strategies                       # list strategies and their parameters
+uv run incubator backtest ma_cross --symbol BTCUSDT --tf 1h
+uv run incubator backtest rsi_reversion -s ETHUSDT -t 15m -p period=7 -p oversold=20
+uv run incubator backtest donchian_breakout --since 2024-01-01 --fee-mult 2 --show-trades 10
+uv run incubator backtest ma_cross --out results/ma.json   # full result: trades, fills, equity
+```
+
+Options: `--capital` (default 10,000 USDT), `--leverage` (default 1),
+`--fee-mult`, `--slippage-ticks` (default 1), `--no-funding`, `--since` and `--until`.
+Fetch the candles first with `incubator data fetch`.
+
+Shipped example strategies: `ma_cross` (SMA crossover), `rsi_reversion`
+(RSI mean reversion with limit entries), `donchian_breakout` (channel breakout
+with a trailing stop). They are examples, not edges. With default parameters
+all three lose money on 2022–2026 BTCUSDT 1h, mostly to fees.
+
+### How fills are simulated
+
+- **Timing.** On bar *t* the strategy sees only closed bars up to *t*. Its
+  orders act from bar *t+1*: market orders fill at the next open.
+- **Costs.**
+  - Taker fee 0.055% and maker fee 0.02%, Bybit's standard rates.
+  - Slippage of 1 tick on every taker fill.
+  - Funding at each stored funding time: longs pay a positive rate,
+    `qty × open × rate`.
+- **Intrabar path.** Inside a bar, price is assumed to move
+  open → low → high → close on an up bar and open → high → low → close on a
+  down bar.
+  - Limit orders, stop-loss, take-profit and liquidation trigger in the order
+    price reaches them on that path. At the same price the order is
+    liquidation, then stop-loss, then take-profit, then limit orders.
+  - A price gap past a stop fills at the open.
+- **Order types.**
+  - Limit orders rest on the book and fill at their price as maker. A limit
+    order that is already marketable when it arrives fills as taker at the
+    open.
+  - Stop-loss and take-profit fill as taker market orders.
+- **Instrument rules.**
+  - Quantities are rounded down to the qty step and prices to the tick size.
+  - Orders below the minimum quantity or notional are rejected, and so are
+    orders that would need more margin than equity covers at the chosen
+    leverage.
+- **End of run.** A position still open at the end is closed at the last close.
+
+### Look-ahead protection
+
+- **Every run.** Each backtest recomputes the strategy's indicators on
+  truncated data and stops with `LookAheadError` if any value changes. That
+  happens if, for example, an indicator uses `shift(-1)`.
+- **Truncation test.** The test suite also runs every shipped strategy on
+  full and truncated data and requires identical decisions. A strategy that
+  peeks at future bars by any route fails that test
+  ([tests/test_lookahead.py](tests/test_lookahead.py)).
+- **Hand-checked scenario.**
+  [tests/test_backtest_scenario.py](tests/test_backtest_scenario.py) checks
+  the engine against a hand-calculated 3-trade scenario to the cent.
+
+## Writing a strategy
+
+Create `incubator/strategies/<name>.py` with one class. The engine finds it
+automatically; nothing else changes.
+
+```python
+import math
+import pandas as pd
+from incubator.core.models import Bar, Intent
+from incubator.sdk import indicators as ta
+from incubator.sdk.context import Context
+from incubator.sdk.strategy import Params, Strategy, param
+
+
+class MyParams(Params):
+    length: int = param(50, low=10, high=200, step=10)  # range used by sweeps
+
+
+class MyStrategy(Strategy[MyParams]):
+    name = "my_strategy"
+    version = "1"
+    params_model = MyParams
+    symbols = ("BTCUSDT",)
+    timeframe = "1h"
+
+    @property
+    def warmup_bars(self) -> int:
+        return self.params.length + 1
+
+    def indicators(self, data: pd.DataFrame):  # computed once, must be causal
+        return {
+            "sma": ta.sma(data["close"], self.params.length),
+            "atr": ta.atr(data["high"], data["low"], data["close"], 14),
+        }
+
+    def on_bar(self, bar: Bar, ctx: Context) -> list[Intent]:
+        sma, atr = ctx.ind("sma"), ctx.ind("atr")
+        if math.isnan(sma):
+            return []
+        qty = ctx.qty_for_notional(ctx.equity * 0.95)
+        if bar.close > sma and ctx.position.is_flat:
+            return ctx.target_position(qty, stop_loss=bar.close - 3 * atr)
+        if bar.close < sma and ctx.position.is_long:
+            return ctx.target_position(0)
+        return []
+```
+
+Rules:
+
+- **No I/O.** A strategy gets bars and returns intents. It never touches the
+  exchange, files or the clock.
+- **Intents.** `OrderIntent` (market or limit, optional `stop_loss`,
+  `take_profit` and `reduce_only`), `CancelIntent`, and `StopsIntent`, which
+  moves the stops of the open position.
+- **Context.**
+  - `ctx` gives read-only history up to the current bar: `ctx.close`,
+    `ctx.history(n)`, `ctx.ind(name, lag)`.
+  - It also gives the account: `ctx.position`, `ctx.equity`, `ctx.cash`,
+    `ctx.open_orders()`.
+  - Helpers: `ctx.target_position()`, `ctx.qty_for_notional()`,
+    `ctx.round_price()`.
+- **Indicators** live in `incubator.sdk.indicators`: `sma`, `ema`, `rsi`,
+  `atr`, `highest`, `lowest`. They are implemented here because pandas-ta
+  pins numpy < 2.3 and cannot be installed with pandas 3.
+
 ## Development
 
 ```sh
@@ -89,7 +214,11 @@ uv run mypy incubator             # core/ is checked with --strict
 incubator/
   core/        models, timeframes, config, logging
   data/        Bybit public client, downloader, Parquet store, gap checks
-  sdk/ strategies/ backtest/ evaluation/ paper/ risk/ registry/ dashboard/   (later milestones)
+  sdk/         Strategy base class, Context, indicators, discovery
+  strategies/  one file per strategy
+  backtest/    engine, SimBroker, cost config, look-ahead checker
+  evaluation/  metrics (sweeps, walk-forward and gates come in Milestone 3)
+  paper/ risk/ registry/ dashboard/   (later milestones)
   cli.py
 tests/
 config/default.yaml
