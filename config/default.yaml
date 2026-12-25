@@ -74,6 +74,9 @@ gates:
   g2_regime_window_days: 30         # market type = the symbol's trailing return over this
   g2_regime_threshold: 0.10         #   above +10% up, below -10% down, else sideways
   g2_regime_min_days: 30            # a market type with fewer days is shown, not judged
+  # Seasonality: profit summed per calendar month over all years (all Januaries, ...).
+  g2_max_calendar_month_share: 0.25       # no calendar month brings more than 25% of the profit
+  g2_min_profitable_calendar_months: 0.5  # at least half of the 12 calendar months make money
   # Luck and fragility, on the version's own symbol:
   g2_min_deflated_sharpe: 0.90      # P(true Sharpe > 0) after counting every sweep trial
   g2_min_neighbours_profitable: 0.70  # share of one-step-away parameter sets still profitable

@@ -111,11 +111,13 @@ export type Run = {
 
 export type Quarter = { start_ts: number; end_ts: number; ret: number; pnl: number; holdout: boolean };
 export type MarketTypeResult = { label: string; days: number; ret: number; judged: boolean; passed: boolean | null };
+export type Season = { month: number; ret: number; pnl: number; years: number };
 export type Scorecard = {
   symbol: string;
   quarters: Quarter[];
   stats: Record<string, number | null>;
   market_types: MarketTypeResult[];
+  seasons?: Season[]; // reports saved before seasonality have none
   checks: GateCheck[];
   passed: boolean;
 };

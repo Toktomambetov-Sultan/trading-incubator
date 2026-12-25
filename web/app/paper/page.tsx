@@ -3,7 +3,7 @@
 import Link from "next/link";
 import { useEffect, useRef, useState } from "react";
 
-import { RunLink, StageBadge, VersionLink } from "@/components/ui";
+import { RunLink, StageBadge, TileHelp, VersionLink } from "@/components/ui";
 import { api, apiBase } from "@/lib/api";
 import { fmtMoney, fmtParams, fmtPrice, fmtTs, sign } from "@/lib/format";
 
@@ -138,10 +138,12 @@ function StrategyCard({ st }: { st: Strat }) {
       <div className="tiles">
         <div className="tile">
           <div className="tile-label">Equity (virtual)</div>
+          <TileHelp label="Equity (virtual)" />
           <div className="tile-value">{fmtMoney(st.equity)}</div>
         </div>
         <div className="tile">
           <div className="tile-label">P&amp;L</div>
+          <TileHelp label="P&L" />
           <div className={`tile-value ${sign(pnl)}`}>
             {pnl >= 0 ? "+" : ""}
             {fmtMoney(pnl)}
@@ -149,22 +151,27 @@ function StrategyCard({ st }: { st: Strat }) {
         </div>
         <div className="tile">
           <div className="tile-label">Position</div>
+          <TileHelp label="Position" />
           <div className="tile-value">{pos.qty === 0 ? "flat" : `${pos.qty > 0 ? "long" : "short"} ${Math.abs(pos.qty)}`}</div>
         </div>
         <div className="tile">
           <div className="tile-label">Entry</div>
+          <TileHelp label="Entry" />
           <div className="tile-value">{pos.qty ? fmtPrice(pos.entry_price) : "–"}</div>
         </div>
         <div className="tile">
           <div className="tile-label">Stop-loss</div>
+          <TileHelp label="Stop-loss" />
           <div className="tile-value">{pos.stop_loss ? fmtPrice(pos.stop_loss) : "–"}</div>
         </div>
         <div className="tile">
           <div className="tile-label">Trades</div>
+          <TileHelp label="Trades" />
           <div className="tile-value">{st.n_trades}</div>
         </div>
         <div className="tile">
           <div className="tile-label">Fees / funding</div>
+          <TileHelp label="Fees / funding" />
           <div className="tile-value">
             {fmtMoney(st.fees)} / {fmtMoney(st.funding)}
           </div>

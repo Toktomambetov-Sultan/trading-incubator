@@ -1,7 +1,7 @@
 "use client";
 
-import { Pass } from "@/components/ui";
-import type { RobustnessReport, Scorecard } from "@/lib/api";
+import { CheckName, Glossary, Pass, Th, TileHelp } from "@/components/ui";
+import type { RobustnessReport, Scorecard, Season } from "@/lib/api";
 import { fmtTs } from "@/lib/format";
 import { type Theme, useTheme } from "@/lib/theme";
 
@@ -60,6 +60,50 @@ function QuarterBars({ card, theme }: { card: Scorecard; theme: Theme }) {
   );
 }
 
+const MONTHS = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"];
+
+/** Return of each calendar month over all years (all Januaries together, ...). */
+function SeasonBars({ seasons, symbol, theme }: { seasons: Season[]; symbol: string; theme: Theme }) {
+  const W = 640, H = 150, padL = 44, padB = 22, padT = 8;
+  const maxAbs = Math.max(0.01, ...seasons.map((m) => Math.abs(m.ret)));
+  const y = (v: number) => padT + ((maxAbs - v) / (2 * maxAbs)) * (H - padT - padB);
+  const slot = (W - padL) / 12;
+  const bw = Math.min(36, slot - 6);
+  const ticks = [maxAbs, 0, -maxAbs];
+  return (
+    <svg viewBox={`0 0 ${W} ${H}`} width="100%" role="img" aria-label={`${symbol} return by calendar month`} style={{ maxWidth: W }}>
+      {ticks.map((t) => (
+        <g key={t}>
+          <line x1={padL} x2={W} y1={y(t)} y2={y(t)} stroke={t === 0 ? theme.textSecondary : theme.grid} strokeWidth={1} />
+          <text x={padL - 6} y={y(t) + 4} textAnchor="end" fontSize="10" fill={theme.textSecondary}>
+            {pct(t, 0)}
+          </text>
+        </g>
+      ))}
+      {seasons.map((m, i) => {
+        const x = padL + i * slot + (slot - bw) / 2;
+        const top = Math.min(y(m.ret), y(0));
+        const h = Math.max(1, Math.abs(y(m.ret) - y(0)));
+        return (
+          <g key={m.month}>
+            <title>{`${MONTHS[m.month - 1]} over ${m.years} year${m.years === 1 ? "" : "s"}: ${pct(m.ret)}, ${m.pnl >= 0 ? "+" : ""}${m.pnl.toFixed(0)} USDT`}</title>
+            <rect x={x - 3} y={padT} width={bw + 6} height={H - padT - padB} fill="transparent" />
+            {m.years > 0 && <rect x={x} y={top} width={bw} height={h} rx={Math.min(4, bw / 2)} fill={m.ret >= 0 ? theme.blue : theme.red} />}
+            <text x={x + bw / 2} y={H - 6} textAnchor="middle" fontSize="10" fill={theme.textSecondary}>
+              {MONTHS[m.month - 1]}
+            </text>
+          </g>
+        );
+      })}
+    </svg>
+  );
+}
+
+function checkValue(card: Scorecard, name: string): number | null {
+  const c = card.checks.find((x) => x.name === name);
+  return typeof c?.value === "number" ? c.value : null;
+}
+
 function ScorecardCard({ card, own }: { card: Scorecard; own: boolean }) {
   const theme = useTheme();
   const s = card.stats;
@@ -80,12 +124,25 @@ function ScorecardCard({ card, own }: { card: Scorecard; own: boolean }) {
         <span><i className="sw" style={{ background: theme.red }} /> loss</span>
         <span><i className="sw sw-hatch" style={{ background: theme.textSecondary }} /> holdout (never used for tuning)</span>
       </div>
+      {card.seasons && card.seasons.length > 0 && (
+        <>
+          <div className="row">
+            <b>Seasonality</b>
+            <span className="muted">
+              each calendar month over all years · best month brings{" "}
+              {checkValue(card, "top calendar month share") === null ? "– (no total profit)" : `${Math.round((checkValue(card, "top calendar month share") ?? 0) * 100)}%`} of the profit ·{" "}
+              {checkValue(card, "profitable calendar months") === null ? "–" : `${Math.round((checkValue(card, "profitable calendar months") ?? 0) * 12)}/12`} months profitable
+            </span>
+          </div>
+          <SeasonBars seasons={card.seasons} symbol={card.symbol} theme={theme} />
+        </>
+      )}
       <table>
         <thead>
           <tr>
-            <th>Market type</th>
-            <th className="num">Days</th>
-            <th className="num">Return</th>
+            <Th label="Market type" />
+            <Th num label="Days" />
+            <Th num label="Return" />
             <th>Result</th>
           </tr>
         </thead>
@@ -132,11 +189,13 @@ export function ConsistencyPanel({ report, symbol }: { report: RobustnessReport;
       <div className="tiles">
         <div className="tile">
           <div className="tile-label">Deflated Sharpe</div>
+          <TileHelp label="Deflated Sharpe" />
           <div className="tile-value">{report.deflated_sharpe === null ? "–" : report.deflated_sharpe.toFixed(2)}</div>
           <div className="muted">over {report.trials} trial{report.trials === 1 ? "" : "s"}</div>
         </div>
         <div className="tile">
           <div className="tile-label">Neighbours profitable</div>
+          <TileHelp label="Neighbours profitable" />
           <div className="tile-value">
             {profitableNeighbours}/{report.neighbours.length}
           </div>
@@ -144,6 +203,7 @@ export function ConsistencyPanel({ report, symbol }: { report: RobustnessReport;
         </div>
         <div className="tile">
           <div className="tile-label">Monte Carlo drawdown</div>
+          <TileHelp label="Monte Carlo drawdown" />
           <div className="tile-value">{(report.mc_drawdown_p95 * 100).toFixed(1)}%</div>
           <div className="muted">95th pct · median {(report.mc_drawdown_median * 100).toFixed(1)}%</div>
         </div>
@@ -153,6 +213,7 @@ export function ConsistencyPanel({ report, symbol }: { report: RobustnessReport;
           <ScorecardCard key={c.symbol} card={c} own={c.symbol === symbol} />
         ))}
       </div>
+      <Glossary terms={["Market type", "Days"]} />
       <section className="card">
         <h2>Checks</h2>
         <table>
@@ -162,10 +223,11 @@ export function ConsistencyPanel({ report, symbol }: { report: RobustnessReport;
                 <td>
                   <Pass ok={c.passed} />
                 </td>
-                <td>{c.name}</td>
+                <td className="check-cell">
+                  <CheckName name={c.name} detail={c.detail} />
+                </td>
                 <td className="num">{typeof c.value === "number" ? (Number.isInteger(c.value) ? c.value : c.value.toFixed(3)) : c.value === null || c.value === undefined ? "–" : String(c.value)}</td>
                 <td className="muted">{String(c.threshold ?? "")}</td>
-                <td className="muted">{c.detail}</td>
               </tr>
             ))}
           </tbody>

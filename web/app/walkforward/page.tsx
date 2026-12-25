@@ -4,7 +4,7 @@ import { useSearchParams, useRouter } from "next/navigation";
 import { Suspense } from "react";
 
 import { LineChart } from "@/components/charts";
-import { Loading, Num } from "@/components/ui";
+import { Glossary, Loading, Num, Th, TileHelp } from "@/components/ui";
 import { type WalkForward, useApi } from "@/lib/api";
 import { fmtParams, fmtTs } from "@/lib/format";
 
@@ -24,18 +24,22 @@ function Detail({ id }: { id: string }) {
             <div className="tiles">
               <div className="tile">
                 <div className="tile-label">In-sample Sharpe</div>
+                <TileHelp label="In-sample Sharpe" />
                 <div className="tile-value">{w.is_sharpe?.toFixed(2) ?? "–"}</div>
               </div>
               <div className="tile">
                 <div className="tile-label">Out-of-sample Sharpe</div>
+                <TileHelp label="Out-of-sample Sharpe" />
                 <div className="tile-value">{w.oos_sharpe?.toFixed(2) ?? "–"}</div>
               </div>
               <div className="tile">
                 <div className="tile-label">OOS / IS</div>
+                <TileHelp label="OOS / IS" />
                 <div className="tile-value">{ratio === null ? "–" : ratio.toFixed(2)}</div>
               </div>
               <div className="tile">
                 <div className="tile-label">OOS return</div>
+                <TileHelp label="OOS return" />
                 <div className={`tile-value ${w.oos_return && w.oos_return > 0 ? "pos" : "neg"}`}>
                   {w.oos_return === null ? "–" : `${(w.oos_return * 100).toFixed(1)}%`}
                 </div>
@@ -51,10 +55,10 @@ function Detail({ id }: { id: string }) {
                     <th>Fold</th>
                     <th>Train</th>
                     <th>Test (unseen)</th>
-                    <th className="num">IS Sharpe</th>
-                    <th className="num">OOS Sharpe</th>
-                    <th className="num">OOS return</th>
-                    <th className="num">OOS trades</th>
+                    <Th num label="IS Sharpe" />
+                    <Th num label="OOS Sharpe" />
+                    <Th num label="OOS return" />
+                    <Th num label="OOS trades" />
                     <th>Chosen parameters</th>
                   </tr>
                 </thead>
@@ -78,6 +82,7 @@ function Detail({ id }: { id: string }) {
                 </tbody>
               </table>
             </div>
+            <Glossary terms={["IS Sharpe", "OOS Sharpe", "OOS return", "OOS trades"]} />
           </div>
         );
       }}

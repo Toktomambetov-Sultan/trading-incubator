@@ -8,7 +8,12 @@ import numpy as np
 import pandas as pd
 import pytest
 
-from incubator.evaluation.consistency import consistency_score, period_buckets, period_stats
+from incubator.evaluation.consistency import (
+    calendar_months,
+    consistency_score,
+    period_buckets,
+    period_stats,
+)
 from incubator.evaluation.sweep import score
 
 H = 3_600_000
@@ -28,6 +33,18 @@ def quarterly_equity(ts: np.ndarray, rets_by_quarter: dict[str, float], start: f
         last = i == len(ts) - 1 or q[i + 1] != q[i]
         if last:
             cur *= 1 + rets_by_quarter.get(q[i], 0.0)
+        eq[i] = cur
+    return eq
+
+
+def monthly_equity(ts: np.ndarray, ret_by_month: dict[int, float], start: float = 1000.0):
+    """Equity that jumps at each month's last bar by that calendar month's return."""
+    m = pd.to_datetime(ts, unit="ms").to_period("M")
+    eq = np.empty(len(ts))
+    cur = start
+    for i in range(len(ts)):
+        if i == len(ts) - 1 or m[i + 1] != m[i]:
+            cur *= 1 + ret_by_month.get(m[i].month, 0.0)
         eq[i] = cur
     return eq
 
@@ -149,7 +166,8 @@ def flat_candles(ts: np.ndarray, price: float = 100.0) -> pd.DataFrame:
 
 def test_scorecard_passes_steady_and_fails_spiky() -> None:
     cfg = GatesConfig()
-    good = scorecard("BTCUSDT", TS, STEADY, 1000.0, flat_candles(TS), ms("2024-07-01"), cfg)
+    every_month = monthly_equity(TS, dict.fromkeys(range(1, 13), 0.007))
+    good = scorecard("BTCUSDT", TS, every_month, 1000.0, flat_candles(TS), ms("2024-07-01"), cfg)
     assert good.passed, [c for c in good.checks if not c.passed]
     bad = scorecard("BTCUSDT", TS, SPIKY, 1000.0, flat_candles(TS), ms("2024-07-01"), cfg)
     assert not bad.passed
@@ -201,3 +219,54 @@ def test_losing_overall_scores_below_steady_even_with_a_positive_median() -> Non
     steady = consistency_score([0.02, 0.02, 0.02, 0.02], top_share=0.25)
     assert spiky_loser is not None and steady is not None
     assert spiky_loser < 0 < steady
+
+
+# ---------- seasonality by calendar month ----------
+
+
+def test_calendar_months_group_the_same_month_across_years() -> None:
+    eq = monthly_equity(TS, {1: 0.10})
+    seasons = calendar_months(TS, eq, 1000.0)
+    assert [m["month"] for m in seasons] == list(range(1, 13))
+    jan = seasons[0]
+    assert jan["years"] == 2 and jan["ret"] == pytest.approx(1.1 * 1.1 - 1)
+    assert jan["pnl"] == pytest.approx(100 + 110)
+    assert all(m["pnl"] == pytest.approx(0) for m in seasons[1:])
+
+
+def test_scorecard_fails_a_strategy_that_only_earns_in_one_calendar_month() -> None:
+    october_only = monthly_equity(TS, {10: 0.05})
+    card = scorecard(
+        "BTCUSDT", TS, october_only, 1000.0, flat_candles(TS), ms("2024-07-01"), GatesConfig()
+    )
+    checks = {c.name: c for c in card.checks}
+    top = checks["top calendar month share"]
+    assert not top.passed and top.value == pytest.approx(1.0)
+    prof = checks["profitable calendar months"]
+    assert not prof.passed and prof.value == pytest.approx(1 / 12)
+    assert len(card.seasons) == 12 and not card.passed
+
+
+def test_scorecard_seasonality_passes_an_even_spread() -> None:
+    every_month = monthly_equity(TS, dict.fromkeys(range(1, 13), 0.007))
+    card = scorecard(
+        "BTCUSDT", TS, every_month, 1000.0, flat_candles(TS), ms("2024-07-01"), GatesConfig()
+    )
+    checks = {c.name: c for c in card.checks}
+    assert checks["top calendar month share"].passed
+    assert checks["top calendar month share"].value == pytest.approx(1 / 12, rel=0.1)
+    assert checks["profitable calendar months"].passed
+
+
+def test_top_calendar_month_share_fails_when_the_total_is_a_loss() -> None:
+    card = scorecard(
+        "BTCUSDT", TS, LOSING, 1000.0, flat_candles(TS), ms("2024-07-01"), GatesConfig()
+    )
+    top = next(c for c in card.checks if c.name == "top calendar month share")
+    assert not top.passed and top.value is None and "not positive" in top.detail
+
+
+def test_gate_config_has_seasonality_thresholds() -> None:
+    cfg = GatesConfig()
+    assert cfg.g2_max_calendar_month_share == 0.25
+    assert cfg.g2_min_profitable_calendar_months == 0.5

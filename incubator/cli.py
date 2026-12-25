@@ -554,6 +554,15 @@ def robustness_cmd(
                 for q in card.quarters
             )
             typer.echo(f"  quarters (* = holdout): {row or 'none'}")
+            if card.seasons:
+                from incubator.evaluation.consistency import MONTH_NAMES
+
+                months = "  ".join(
+                    f"{MONTH_NAMES[m['month'] - 1]} {m['ret'] * 100:+.1f}%"
+                    for m in card.seasons
+                    if m["years"]
+                )
+                typer.echo(f"  calendar months (all years): {months}")
             for m in card.market_types:
                 state = "not judged" if not m.judged else ("ok" if m.passed else "FAIL")
                 typer.echo(

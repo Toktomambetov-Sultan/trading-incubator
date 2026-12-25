@@ -230,6 +230,7 @@ candidate's own symbol and on every symbol in `gates.g2_symbols` (default:
 | profitable quarters | ≥ 60% of UTC calendar quarters |
 | top quarter share | no quarter brings more than 30% of the total profit |
 | worst quarter | no quarter loses more than 10% |
+| seasonality | profit added up per calendar month over all years (all Januaries, all Februaries, …): no calendar month brings more than 25% of the total profit (an even spread is about 8%), and at least half of the 12 months make money |
 | market types | the return in up, down and sideways days (trailing 30-day return beyond ±10%) is ≥ −2% in each type with ≥ 30 days |
 | consistent symbols | ≥ `g2_min_symbols` symbols pass all of the above, the own symbol included |
 | deflated Sharpe | ≥ 0.90: the Sharpe ratio is still significant after counting every parameter set tried on this strategy, symbol and timeframe (Bailey & López de Prado) |
@@ -238,7 +239,8 @@ candidate's own symbol and on every symbol in `gates.g2_symbols` (default:
 
 `incubator robustness <id>` prints the same report without promoting, and the
 version page of the dashboard shows it as quarterly bars per symbol (hatched
-bars are the holdout), a market-type table and the other checks.
+bars are the holdout), 12 calendar-month seasonality bars, a market-type table
+and the other checks.
 
 G2 reuses the latest walk-forward of the strategy version on the same symbol
 and timeframe, or runs one. Every gate check, every run it needed and every

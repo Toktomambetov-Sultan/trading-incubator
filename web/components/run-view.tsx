@@ -3,7 +3,7 @@
 import { useMemo, useState } from "react";
 
 import { EquityPanel, PriceChart } from "@/components/charts";
-import { Loading, MetricTiles, Num, VersionLink } from "@/components/ui";
+import { Glossary, Loading, MetricTiles, Num, Th, VersionLink } from "@/components/ui";
 import { type Candles, type Equity, type RunDetail, useApi } from "@/lib/api";
 import { fmtMoney, fmtParams, fmtPrice, fmtTs } from "@/lib/format";
 
@@ -76,14 +76,14 @@ export function RunView({ runId, compact = false }: { runId: string; compact?: b
                     <th>Entry (UTC)</th>
                     <th>Exit (UTC)</th>
                     <th className="num">Qty</th>
-                    <th className="num">Entry</th>
+                    <Th num label="Entry" />
                     <th className="num">Exit</th>
-                    <th className="num">Gross</th>
-                    <th className="num">Fees</th>
-                    <th className="num">Funding</th>
-                    <th className="num">Net P&amp;L</th>
-                    <th>Exit reason</th>
-                    <th className="num">Bars</th>
+                    <Th num label="Gross" />
+                    <Th num label="Fees" />
+                    <Th num label="Funding" />
+                    <Th num label="Net P&L" />
+                    <Th label="Exit reason" />
+                    <Th num label="Bars" />
                   </tr>
                 </thead>
                 <tbody>
@@ -106,6 +106,7 @@ export function RunView({ runId, compact = false }: { runId: string; compact?: b
                 </tbody>
               </table>
             </div>
+            <Glossary terms={["Gross", "Fees", "Funding", "Net P&L", "Bars", "Exit reason"]} />
           </section>
           {!compact && (
             <details>

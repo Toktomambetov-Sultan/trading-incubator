@@ -1,5 +1,6 @@
 """Consistency over time: calendar-period returns, the `consistency` objective,
-market types and the per-symbol scorecard used by gate G2.
+market types, seasonality by calendar month and the per-symbol scorecard used by
+gate G2.
 
 A strategy that made its money in one stretch of the market ("seasonal fit")
 shows up here as few profitable periods or one period carrying the profit.
@@ -107,6 +108,59 @@ def period_stats(buckets: Sequence[Bucket]) -> dict[str, float | None]:
     }
 
 
+# ---------- seasonality ----------
+
+
+def calendar_months(ts: np.ndarray, equity: np.ndarray, initial: float) -> list[dict[str, Any]]:
+    """Profit grouped by calendar month over all years (all Januaries together, ...).
+    One entry per month 1..12: compounded return, summed pnl, and how many years of
+    that month the history covers (0 = not covered)."""
+    out: list[dict[str, Any]] = [
+        {"month": m, "ret": 0.0, "pnl": 0.0, "years": 0} for m in range(1, 13)
+    ]
+    growth = [1.0] * 12
+    for b in period_buckets(ts, equity, initial, "month"):
+        m = pd.Timestamp(b.start_ts, unit="ms").month
+        e = out[m - 1]
+        e["pnl"] += b.pnl
+        e["years"] += 1
+        growth[m - 1] *= 1 + b.ret
+    for e, g in zip(out, growth, strict=True):
+        e["ret"] = g - 1
+    return out
+
+
+def seasonality_checks(seasons: Sequence[dict[str, Any]], cfg: GatesConfig) -> list[GateCheck]:
+    covered = [s for s in seasons if s["years"] > 0]
+    total = sum(s["pnl"] for s in covered)
+    top = max((s["pnl"] for s in covered), default=0.0) / total if total > 0 else None
+    best = max(covered, key=lambda s: s["pnl"], default=None)
+    prof = sum(1 for s in covered if s["pnl"] > 0) / len(covered) if covered else None
+    return [
+        GateCheck(
+            name="top calendar month share",
+            passed=top is not None and top <= cfg.g2_max_calendar_month_share,
+            value=top,
+            threshold=f"<= {cfg.g2_max_calendar_month_share:g}",
+            detail=(
+                "total profit is not positive"
+                if top is None
+                else f"best: {MONTH_NAMES[best['month'] - 1] if best else '?'}"
+            ),
+        ),
+        GateCheck(
+            name="profitable calendar months",
+            passed=prof is not None and prof >= cfg.g2_min_profitable_calendar_months,
+            value=prof,
+            threshold=f">= {cfg.g2_min_profitable_calendar_months:g}",
+            detail=f"{len(covered)} calendar months covered",
+        ),
+    ]
+
+
+MONTH_NAMES = ("Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec")
+
+
 # ---------- market types ----------
 
 
@@ -141,6 +195,7 @@ class Scorecard(BaseModel):
     quarters: list[dict[str, Any]]  # start_ts, end_ts, ret, pnl, holdout
     stats: dict[str, float | None]
     market_types: list[MarketTypeResult]
+    seasons: list[dict[str, Any]] = []  # month 1..12: ret, pnl, years (older reports: none)
     checks: list[GateCheck]
     passed: bool
 
@@ -165,7 +220,7 @@ def scorecard(
     holdout_start_ts: int,
     cfg: GatesConfig,
 ) -> Scorecard:
-    """Quarterly and market-type consistency of one backtest (gate G2)."""
+    """Quarterly, seasonal and market-type consistency of one backtest (gate G2)."""
     buckets = period_buckets(ts, equity, initial, "quarter")
     stats = period_stats(buckets)
     quarters = [
@@ -205,6 +260,8 @@ def scorecard(
             threshold=f">= {cfg.g2_worst_quarter:g}",
         ),
     ]
+    seasons = calendar_months(ts, equity, initial)
+    checks += seasonality_checks(seasons, cfg)
     labels = label_market_types(candles, cfg.g2_regime_window_days, cfg.g2_regime_threshold)
     rets = _daily_returns(ts, equity, initial)
     joined = pd.concat([rets.rename("ret"), labels], axis=1, join="inner")
@@ -233,6 +290,7 @@ def scorecard(
         quarters=quarters,
         stats=stats,
         market_types=types,
+        seasons=seasons,
         checks=checks,
         passed=all(c.passed for c in checks),
     )

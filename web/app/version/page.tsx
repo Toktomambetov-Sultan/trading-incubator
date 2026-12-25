@@ -5,7 +5,7 @@ import { Suspense } from "react";
 
 import { ConsistencyPanel } from "@/components/consistency";
 import { RunView } from "@/components/run-view";
-import { Loading, Num, Pass, RunLink, StageBadge } from "@/components/ui";
+import { CheckName, Glossary, Loading, Num, Pass, RunLink, StageBadge, Th } from "@/components/ui";
 import { type VersionDetail, useApi } from "@/lib/api";
 import { fmtParams, fmtTs } from "@/lib/format";
 
@@ -67,10 +67,11 @@ function VersionPage() {
                             <td>
                               <Pass ok={c.passed} />
                             </td>
-                            <td>{c.name}</td>
+                            <td className="check-cell">
+                              <CheckName name={c.name} detail={c.detail} />
+                            </td>
                             <td className="num">{fmtCheckValue(c.value)}</td>
                             <td className="muted">{String(c.threshold ?? "")}</td>
-                            <td className="muted">{c.detail}</td>
                           </tr>
                         ))}
                       </tbody>
@@ -103,10 +104,10 @@ function VersionPage() {
                     <th>Purpose</th>
                     <th>Market</th>
                     <th>Period</th>
-                    <th className="num">Return</th>
-                    <th className="num">Max DD</th>
-                    <th className="num">Sharpe</th>
-                    <th className="num">Trades</th>
+                    <Th num label="Return" />
+                    <Th num label="Max DD" />
+                    <Th num label="Sharpe" />
+                    <Th num label="Trades" />
                   </tr>
                 </thead>
                 <tbody>
@@ -132,6 +133,7 @@ function VersionPage() {
                 </tbody>
               </table>
             </div>
+            <Glossary terms={["Return", "Max DD", "Sharpe", "Trades"]} />
           </section>
 
           {v.ref_run && (

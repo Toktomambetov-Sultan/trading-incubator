@@ -371,6 +371,7 @@ def loosen_robustness(evaluator: Evaluator) -> None:
     g.g2_min_profitable_quarters, g.g2_max_quarter_profit_share, g.g2_worst_quarter = 0, 100, -1
     g.g2_min_regime_return, g.g2_min_deflated_sharpe = -1, 0
     g.g2_min_neighbours_profitable, g.g2_min_neighbour_ratio, g.g2_max_mc_drawdown = 0, -100, 1
+    g.g2_max_calendar_month_share, g.g2_min_profitable_calendar_months = 100, 0
     evaluator.cfg.evaluation.objective = "sharpe"
 
 

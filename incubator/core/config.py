@@ -108,6 +108,9 @@ class GatesConfig(BaseModel):
     g2_regime_window_days: int = 30
     g2_regime_threshold: float = 0.10
     g2_regime_min_days: int = 30
+    # seasonality: profit summed per calendar month (all Januaries, all Februaries, ...)
+    g2_max_calendar_month_share: float = 0.25
+    g2_min_profitable_calendar_months: float = 0.5
     # luck and fragility (version's own symbol)
     g2_min_deflated_sharpe: float = 0.90
     g2_min_neighbours_profitable: float = 0.70

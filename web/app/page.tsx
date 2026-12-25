@@ -3,7 +3,7 @@
 import Link from "next/link";
 import { useState } from "react";
 
-import { Loading, Num, RunLink, StageBadge, STAGES, VersionLink } from "@/components/ui";
+import { Glossary, Loading, Num, RunLink, STAGES, StageBadge, Th, VersionLink } from "@/components/ui";
 import { type Version, useApi } from "@/lib/api";
 import { fmtParams } from "@/lib/format";
 
@@ -61,13 +61,13 @@ export default function Leaderboard() {
                             <th>#</th>
                             <th>Strategy</th>
                             <th>Market</th>
-                            <th className="num">Return</th>
-                            <th className="num">CAGR</th>
-                            <th className="num">Max DD</th>
-                            <th className="num">Sharpe</th>
-                            <th className="num">PF</th>
-                            <th className="num">Win rate</th>
-                            <th className="num">Trades</th>
+                            <Th num label="Return" />
+                            <Th num label="CAGR" />
+                            <Th num label="Max DD" />
+                            <Th num label="Sharpe" />
+                            <Th num label="PF" />
+                            <Th num label="Win rate" />
+                            <Th num label="Trades" />
                             <th>Run</th>
                             <th>Parameters</th>
                           </tr>
@@ -102,6 +102,7 @@ export default function Leaderboard() {
                   </section>
                 );
               })}
+              <Glossary terms={["Return", "CAGR", "Max DD", "Sharpe", "PF", "Win rate", "Trades"]} />
               <p className="muted">
                 Promote with <span className="mono">incubator promote &lt;id&gt;</span>; every gate check shows on the candidate page. See also <Link href="/runs/">all runs</Link>.
               </p>

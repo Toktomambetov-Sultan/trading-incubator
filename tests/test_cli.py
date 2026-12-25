@@ -154,5 +154,6 @@ def test_robustness_command_prints_and_does_not_promote(
     assert r.exit_code in (0, 2), r.output
     assert "profitable quarters" in r.output and "deflated Sharpe" in r.output
     assert "Monte Carlo" in r.output
+    assert "calendar months (all years)" in r.output and "top calendar month share" in r.output
     r = runner.invoke(cli.app, ["report", "1", *c])
     assert "backtest" in r.output  # stage unchanged

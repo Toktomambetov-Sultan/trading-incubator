@@ -2,7 +2,7 @@
 
 import { useMemo, useState } from "react";
 
-import { Loading, Num, RunLink, StageBadge, VersionLink } from "@/components/ui";
+import { Glossary, Loading, Num, RunLink, StageBadge, Th, VersionLink } from "@/components/ui";
 import { type Run, useApi } from "@/lib/api";
 import { fmtTs } from "@/lib/format";
 
@@ -37,6 +37,7 @@ export default function RunsPage() {
       </div>
       <Loading state={runs}>
         {() => (
+          <>
           <div className="table-wrap">
             <table>
               <thead>
@@ -48,10 +49,10 @@ export default function RunsPage() {
                   <th>Purpose</th>
                   <th>Market</th>
                   <th>Period</th>
-                  <th className="num">Return</th>
-                  <th className="num">Max DD</th>
-                  <th className="num">Sharpe</th>
-                  <th className="num">Trades</th>
+                  <Th num label="Return" />
+                  <Th num label="Max DD" />
+                  <Th num label="Sharpe" />
+                  <Th num label="Trades" />
                   <th>Status</th>
                 </tr>
               </thead>
@@ -86,6 +87,8 @@ export default function RunsPage() {
               </tbody>
             </table>
           </div>
+          <Glossary terms={["Return", "Max DD", "Sharpe", "Trades"]} />
+          </>
         )}
       </Loading>
     </>

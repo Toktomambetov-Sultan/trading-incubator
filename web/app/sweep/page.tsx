@@ -4,7 +4,7 @@ import { useSearchParams } from "next/navigation";
 import { Suspense, useEffect, useMemo, useState } from "react";
 
 import { Heatmap } from "@/components/heatmap";
-import { Loading, Num } from "@/components/ui";
+import { Glossary, Loading, Num, Th } from "@/components/ui";
 import { type SweepDetail, useApi } from "@/lib/api";
 import { METRIC_LABELS, fmtParams, fmtTs } from "@/lib/format";
 
@@ -97,11 +97,11 @@ function SweepPage() {
                 <thead>
                   <tr>
                     <th>#</th>
-                    <th className="num">Sharpe</th>
-                    <th className="num">Return</th>
-                    <th className="num">Max DD</th>
-                    <th className="num">PF</th>
-                    <th className="num">Trades</th>
+                    <Th num label="Sharpe" />
+                    <Th num label="Return" />
+                    <Th num label="Max DD" />
+                    <Th num label="PF" />
+                    <Th num label="Trades" />
                     <th>Parameters</th>
                   </tr>
                 </thead>
@@ -120,6 +120,7 @@ function SweepPage() {
                 </tbody>
               </table>
             </div>
+            <Glossary terms={["Sharpe", "Return", "Max DD", "PF", "Trades"]} />
             <p className="muted">
               Backtest a set with <span className="mono">incubator backtest {s.strategy} -p name=value …</span>, then promote it.
             </p>
