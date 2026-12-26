@@ -227,3 +227,32 @@ export type Dataset = {
 };
 
 export type Alert = { id: number; ts: number; level: string; source: string; message: string; version_id: number | null };
+
+// ---------- chart workspace (incubator/dashboard/chart.py) ----------
+
+export type ChartSymbol = { symbol: string; stored: string[]; frames: string[] };
+export type ChartCandles = {
+  symbol: string;
+  timeframe: string;
+  base: string;
+  bar_ms: number;
+  has_more: boolean;
+  first_ts: number;
+  last_ts: number;
+  ts: number[];
+  open: number[];
+  high: number[];
+  low: number[];
+  close: number[];
+  volume: number[];
+};
+export type IndicatorSeries = { name: string; overlay: boolean; values: (number | null)[] };
+export type Indicators = { timeframe: string; ts: number[]; series: IndicatorSeries[] };
+
+export type PaperPosition = { qty: number; entry_price: number; stop_loss: number | null; take_profit: number | null };
+export type PaperStrategy = { deployment_id: number; version_id: number; symbol: string; timeframe: string; status: string; run_id: string | null; position: PaperPosition };
+export type PaperStatus = {
+  runner: { pid: number; ts: number; exchange: string } | null; // null: no runner
+  kill_pending: { reason: string; source: string; ts: number } | null;
+  strategies: PaperStrategy[];
+};

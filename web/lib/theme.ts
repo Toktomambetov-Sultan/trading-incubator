@@ -15,6 +15,9 @@ export type Theme = {
   red: string; // diverging negative
   neutral: string; // diverging midpoint
   seq: string[]; // sequential blue ramp, light -> dark
+  // categorical slots after blue and red (which mark rising/falling): orange,
+  // aqua, magenta, violet, yellow, green; used in this fixed order
+  cat: string[];
 };
 
 const SEQ = ["#cce3fd", "#b6d5f8", "#9dc8f7", "#84b9f3", "#6aabf1", "#519ced", "#338ced", "#257de0", "#2370cd", "#1b64be", "#1757ac", "#0f4a96", "#0e3d7e"];
@@ -30,6 +33,7 @@ export const LIGHT: Theme = {
   red: "#ec4647",
   neutral: "#efefef",
   seq: SEQ,
+  cat: ["#f47230", "#00b894", "#ee7fac", "#6a4ce2", "#f2a600", "#008a17"],
 };
 
 export const DARK: Theme = {
@@ -44,6 +48,7 @@ export const DARK: Theme = {
   neutral: "#383838",
   // on dark, magnitude grows toward the light end
   seq: [...SEQ].reverse(),
+  cat: ["#e76624", "#00a888", "#e24d8b", "#9887ef", "#d28e05", "#0aac23"],
 };
 
 export function useTheme(): Theme {

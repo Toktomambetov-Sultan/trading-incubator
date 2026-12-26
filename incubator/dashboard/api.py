@@ -23,6 +23,7 @@ from fastapi.staticfiles import StaticFiles
 from incubator.core.config import AppConfig
 from incubator.core.models import DatasetKey
 from incubator.core.timeframes import Timeframe
+from incubator.dashboard.chart import chart_router
 from incubator.data.store import MarketStore
 from incubator.evaluation.sweep import param_space
 from incubator.registry.repo import Registry, RunInfo, VersionInfo
@@ -102,6 +103,7 @@ def create_app(cfg: AppConfig, *, serve_web: bool = True) -> FastAPI:
     store = MarketStore(cfg.data.dir)
     app.state.registry = registry
     app.state.store = store
+    app.include_router(chart_router(cfg.data.category, store, registry))
     app.state.cfg = cfg
 
     def ref_run(v: VersionInfo) -> RunInfo | None:

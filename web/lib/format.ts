@@ -42,6 +42,13 @@ export function fmtPrice(v: number): string {
   return v.toLocaleString("en-US", { maximumFractionDigits: 6 });
 }
 
+/** An indicator value: as many decimals as the size of the number needs. */
+export function fmtLevel(v: number): string {
+  const a = Math.abs(v);
+  const d = a >= 1000 ? 1 : a >= 10 ? 2 : a >= 1 ? 3 : 5;
+  return v.toLocaleString("en-US", { minimumFractionDigits: d, maximumFractionDigits: d });
+}
+
 export function fmtTs(ms: number, withTime = true): string {
   const d = new Date(ms);
   const iso = d.toISOString();

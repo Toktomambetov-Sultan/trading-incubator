@@ -281,7 +281,49 @@ serves along with the API, so one process runs the whole dashboard. To work on
 the UI with hot reload, run `uv run incubator dashboard` and `cd web && npm run dev`
 side by side and open http://127.0.0.1:3000.
 
-Pages:
+### Chart workspace (the home page)
+
+The home page is a chart of one strategy's trades, with the statistics kept
+to the sides:
+
+- **Left**: every candidate grouped by stage (paper first), with a search box.
+  Pick one to chart it.
+- **Centre**: price chart of the run you pick (full history, G1, holdout,
+  another symbol, or a paper run). Each trade is a shaded box from entry to
+  exit (blue for a win, red for a loss) with entry arrows and exit labels
+  (`SL`, `TP`, `exit`, `end` plus the P&L). The strategy's own indicators are
+  drawn from its parameters: price-level lines (moving averages, ranges) on
+  the price, the others (ATR, RSI) in a pane below. Volume and the run's
+  equity curve can be switched on. An open paper position shows its entry,
+  stop-loss and take-profit lines.
+- **Timeframes**: 1m, 5m, 15m, 30m, 1h, 2h, 4h, 1D, 1W. Each is built from the
+  coarsest stored timeframe that divides it (4h from 1h, 5m from 1m; weeks
+  start on Monday, UTC), so nothing extra needs storing. A button is greyed out
+  when no stored data is fine enough. For 1m and 5m, fetch them first:
+  `uv run incubator data fetch --tf 1m --tf 5m`.
+- **Chart types**: candles, hollow candles, Heikin-Ashi, OHLC bars, line, step
+  line, area, baseline, and the time-free types Renko, range bars and N-line
+  break. Renko and range bars take a box size (automatic: about one typical
+  candle), and line break takes a number of lines. Time-free bars keep the time
+  of the candle that made them, so trades and indicators still land in the
+  right place.
+- **Right**: the selected trade (entry, exit, holding time, exit reason, fees,
+  funding), the trade list, the run's statistics, and a summary of the gates
+  and the robustness report. **Full report** opens the whole candidate page in
+  a window.
+
+History loads as you scroll: the chart asks for 1,500 bars at a time
+(`/api/chart/candles?symbol=&tf=&end=&limit=`). Clicking a trade on the chart
+or in the list selects it and jumps to it, also after a timeframe change. The
+address keeps the view (`?v=<candidate>&run=<run>&tf=4h&type=renko&t=<trade>`),
+so a view can be bookmarked or shared. Backtest trades do not store their
+stop-loss levels, so their boxes span entry to exit price.
+
+On narrow windows the strategy list becomes a drawer (**☰ Strategies**), the
+page menu folds into one button, and on phones the details move under the
+chart. The kill switch stays in the top bar on every page.
+
+Other pages (in the top menu):
 
 - **Leaderboard**: every candidate by stage, with return, CAGR, drawdown,
   Sharpe, profit factor and trades.
@@ -529,6 +571,7 @@ Rules:
 uv run pytest                     # all tests (about a minute)
 uv run ruff check . && uv run ruff format --check .
 uv run mypy incubator             # core/ is checked with --strict
+cd web && npm test && npx tsc --noEmit   # chart transforms (node's test runner)
 
 # coverage of the core, backtest and risk code (must stay at 80% or more)
 uv run pytest --cov=incubator.core --cov=incubator.backtest --cov=incubator.risk --cov-fail-under=80
@@ -557,7 +600,7 @@ incubator/
                consistency (quarters, market types), dsr (deflated Sharpe),
                robustness (neighbours, Monte Carlo, report)
   registry/    SQLite schema and repository (versions, runs, sweeps, gates)
-  dashboard/   FastAPI app (api.py, paper_routes.py) for the web UI
+  dashboard/   FastAPI app (api.py, chart.py, paper_routes.py) for the web UI
   paper/       runner, Bybit demo adapter, simulated exchange, ledger, store (deployments, orders, fills)
   risk/        risk manager and kill switch flags
   cli.py
